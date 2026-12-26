@@ -1,0 +1,66 @@
+//! Unofficial async client for the [Frigate](https://frigate.video) NVR HTTP API.
+//!
+//! Not affiliated with Frigate or its authors.
+//!
+//! ```no_run
+//! use frigate_client::{Client, EventsQuery, SnapshotOptions, Timestamp};
+//!
+//! # async fn run() -> frigate_client::Result<()> {
+//! // Port 5000 needs no auth. On 8971, add .login(user, password).
+//! let frigate = Client::builder("http://frigate.local:5000").build()?;
+//! println!("Frigate {}", frigate.version().await?);
+//!
+//! let q = EventsQuery::new()
+//!     .labels(["person"])
+//!     .after(Timestamp::now().offset(-3600.0))
+//!     .has_snapshot(true);
+//! for ev in frigate.events(&q).await? {
+//!     let jpg = frigate.event_snapshot(&ev.id, &SnapshotOptions::new().crop()).await?;
+//!     println!("{} {} on {}: {} bytes", ev.id, ev.label, ev.camera, jpg.len());
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! What's covered: version, config, camera names, stats; events (list with filters, get, delete,
+//! sub label, description, retain, manual create/end); review items (list, get, by event, mark
+//! reviewed); recordings (segments, hourly summary, days, clip URL and download); snapshots,
+//! thumbnails, clips and the latest frame. Anything else goes through [`Client::get_json`] or
+//! [`Client::request`].
+//!
+//! ## Auth
+//!
+//! Frigate's internal port (5000) has no auth. The main port (8971) wants a JWT: use
+//! [`ClientBuilder::login`] to log in on the first 401 and again when the token expires, or
+//! [`ClientBuilder::token`] with a token you stored. [`ClientBuilder::basic_auth`] is for a reverse
+//! proxy that asks for it.
+//!
+//! ## TLS
+//!
+//! rustls is on by default. Use `default-features = false, features = ["native-tls"]` for the
+//! platform TLS library.
+
+#![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
+mod client;
+mod error;
+mod events;
+mod media;
+mod recordings;
+mod reviews;
+mod system;
+mod types;
+
+pub use client::{Client, ClientBuilder, DEFAULT_COOKIE_NAME};
+pub use error::{Error, Result};
+pub use events::{CreateEvent, Event, EventData, EventsQuery};
+pub use media::{SnapshotOptions, ThumbnailFormat};
+pub use recordings::{Recording, RecordingDay, RecordingHour};
+pub use reviews::{ReviewData, ReviewSegment, ReviewsQuery};
+pub use system::{CameraStats, DetectorStats, ServiceStats, Stats, StorageStats};
+pub use types::{Attribute, Severity, Timestamp};
+
+/// The reqwest version this crate is built on, for [`ClientBuilder::http_client`] and streamed
+/// responses.
+pub use reqwest;

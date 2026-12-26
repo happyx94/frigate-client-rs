@@ -1,0 +1,157 @@
+use bytes::Bytes;
+use reqwest::StatusCode;
+
+/// Result type used by this crate.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Everything a call can fail with.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Frigate answered with a non-2xx status.
+    #[error("frigate: {}", api_message(*status, message.as_deref(), body))]
+    Api {
+        /// HTTP status.
+        status: StatusCode,
+        /// The message from the JSON body, when Frigate sent one.
+        message: Option<String>,
+        /// The first 64 KiB of the body.
+        body: Bytes,
+    },
+    /// Frigate answered 2xx but `{"success": false}`.
+    #[error("frigate: {0}")]
+    Rejected(String),
+    /// Transport error: connect, TLS, timeout, body read.
+    #[error("frigate: {0}")]
+    Http(#[from] reqwest::Error),
+    /// The response body was not the JSON this crate expected.
+    #[error("frigate: decode {context}: {source}")]
+    Decode {
+        /// Method and path of the call.
+        context: String,
+        /// The serde error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A bad base URL or builder setting.
+    #[error("frigate: {0}")]
+    Config(String),
+    /// Login returned 2xx but no token cookie.
+    #[error("frigate: login succeeded but no token cookie came back")]
+    NoToken,
+}
+
+impl Error {
+    /// The HTTP status for [`Error::Api`], or the status reqwest saw.
+    pub fn status(&self) -> Option<StatusCode> {
+        match self {
+            Error::Api { status, .. } => Some(*status),
+            Error::Http(e) => e.status(),
+            _ => None,
+        }
+    }
+
+    /// True for a 404 from Frigate, such as an unknown event ID or an event without a snapshot.
+    pub fn is_not_found(&self) -> bool {
+        self.status() == Some(StatusCode::NOT_FOUND)
+    }
+
+    /// True for a 401 from Frigate.
+    pub fn is_unauthorized(&self) -> bool {
+        self.status() == Some(StatusCode::UNAUTHORIZED)
+    }
+
+    pub(crate) fn from_body(status: StatusCode, body: Bytes) -> Self {
+        Error::Api {
+            status,
+            message: parse_message(&body),
+            body,
+        }
+    }
+}
+
+fn api_message(status: StatusCode, message: Option<&str>, body: &Bytes) -> String {
+    let mut msg = message.map(str::to_owned).unwrap_or_default();
+    if msg.is_empty() && !looks_like_html(body) {
+        msg = String::from_utf8_lossy(body).trim().to_owned();
+        if msg.chars().count() > 200 {
+            msg = msg.chars().take(200).collect::<String>() + "...";
+        }
+    }
+    if msg.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status}: {msg}")
+    }
+}
+
+fn looks_like_html(body: &[u8]) -> bool {
+    let start = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(body.len());
+    body[start..].starts_with(b"<")
+}
+
+/// Frigate sends `"text"`, `{"message": "..."}` or FastAPI's `{"detail": ...}`.
+fn parse_message(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    match v {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Object(m) => {
+            if let Some(serde_json::Value::String(s)) = m.get("message") {
+                if !s.is_empty() {
+                    return Some(s.clone());
+                }
+            }
+            match m.get("detail")? {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Null => None,
+                other => Some(other.to_string()),
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages() {
+        let e = Error::from_body(
+            StatusCode::NOT_FOUND,
+            Bytes::from_static(b"{\"success\":false,\"message\":\"Event not found\"}"),
+        );
+        assert_eq!(e.to_string(), "frigate: 404 Not Found: Event not found");
+        assert!(e.is_not_found());
+
+        let e = Error::from_body(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Bytes::from_static(b"{\"detail\":[{\"loc\":[\"query\",\"limit\"]}]}"),
+        );
+        assert!(e.to_string().contains("loc"));
+
+        let e = Error::from_body(
+            StatusCode::BAD_GATEWAY,
+            Bytes::from_static(b"  <html><body>bad gateway</body></html>"),
+        );
+        assert_eq!(e.to_string(), "frigate: 502 Bad Gateway");
+
+        let e = Error::from_body(
+            StatusCode::NOT_FOUND,
+            Bytes::from_static(b"\"Camera not found\""),
+        );
+        assert_eq!(e.to_string(), "frigate: 404 Not Found: Camera not found");
+
+        let e = Error::from_body(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Bytes::from_static(b"plain text"),
+        );
+        assert_eq!(
+            e.to_string(),
+            "frigate: 500 Internal Server Error: plain text"
+        );
+    }
+}

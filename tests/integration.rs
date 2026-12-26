@@ -1,0 +1,239 @@
+//! Runs against a real Frigate. CI starts one in Docker with integration/config.yml.
+//! FRIGATE_URL is the unauthenticated port (5000), FRIGATE_AUTH_URL the authenticated one (8971).
+//! Without FRIGATE_URL these tests do nothing, unless FRIGATE_REQUIRED is set.
+
+#![cfg(any(feature = "rustls", feature = "native-tls"))]
+
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use frigate_client::{Client, CreateEvent, EventsQuery, ReviewsQuery, SnapshotOptions, Timestamp};
+
+fn env_url(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => {
+            assert!(
+                std::env::var_os("FRIGATE_REQUIRED").is_none(),
+                "{name} not set but FRIGATE_REQUIRED is"
+            );
+            eprintln!("skipped: {name} not set");
+            None
+        }
+    }
+}
+
+async fn until<T, F, Fut>(what: &str, max: Duration, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let end = Instant::now() + max;
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test]
+async fn system_endpoints() {
+    let Some(url) = env_url("FRIGATE_URL") else {
+        return;
+    };
+    let c = Client::new(&url).unwrap();
+    let v = c.version().await.unwrap();
+    assert!(
+        v.chars().next().is_some_and(|ch| ch.is_ascii_digit()),
+        "version {v:?}"
+    );
+    assert_eq!(c.camera_names().await.unwrap(), ["test_cam"]);
+    let cfg = c.config().await.unwrap();
+    assert!(cfg["cameras"]["test_cam"].is_object());
+
+    let stats = until("camera stats", Duration::from_secs(60), || async {
+        c.stats()
+            .await
+            .ok()
+            .filter(|s| s.cameras.contains_key("test_cam"))
+    })
+    .await;
+    assert!(stats.service.uptime >= 0.0);
+    assert!(!stats.service.version.is_empty());
+
+    let jpg = until("latest frame", Duration::from_secs(60), || async {
+        c.latest_frame("test_cam", &SnapshotOptions::new().height(180))
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(&jpg[..2], &[0xff, 0xd8]);
+    eprintln!("system ok: Frigate {v}");
+}
+
+#[tokio::test]
+async fn manual_event_lifecycle() {
+    let Some(url) = env_url("FRIGATE_URL") else {
+        return;
+    };
+    let c = Client::new(&url).unwrap();
+    let id = c
+        .create_event(
+            "test_cam",
+            "doorbell",
+            &CreateEvent::new().sub_label("ring").score(0.9).open(),
+        )
+        .await
+        .unwrap();
+    assert!(!id.is_empty());
+
+    let ev = until("event", Duration::from_secs(30), || async {
+        c.event(&id).await.ok()
+    })
+    .await;
+    assert_eq!(ev.camera, "test_cam");
+    assert_eq!(ev.label, "doorbell");
+    assert!(ev.start_time.0 > 1.6e9);
+    assert!(ev.in_progress());
+
+    c.end_event(&id, None).await.unwrap();
+    until("event end", Duration::from_secs(30), || async {
+        c.event(&id).await.ok().filter(|e| !e.in_progress())
+    })
+    .await;
+    c.set_sub_label(&id, "Alice", Some(0.8)).await.unwrap();
+    c.set_description(&id, "integration test").await.unwrap();
+    c.retain_event(&id, true).await.unwrap();
+    let done = until("sub label and retain", Duration::from_secs(30), || async {
+        c.event(&id)
+            .await
+            .ok()
+            .filter(|e| e.sub_label.as_deref() == Some("Alice") && e.retain_indefinitely)
+    })
+    .await;
+    assert_eq!(done.data.description.as_deref(), Some("integration test"));
+    assert!(done.duration().is_some());
+
+    let list = c
+        .events(
+            &EventsQuery::new()
+                .cameras(["test_cam"])
+                .labels(["doorbell"])
+                .limit(10),
+        )
+        .await
+        .unwrap();
+    assert!(list.iter().any(|e| e.id == id));
+    let after = c
+        .events(
+            &EventsQuery::new()
+                .after(done.start_time.offset(-60.0))
+                .favorites(true),
+        )
+        .await
+        .unwrap();
+    assert!(after.iter().any(|e| e.id == id));
+
+    // Review items come from the review maintainer; decode whatever is there.
+    let reviews = c
+        .reviews(
+            &ReviewsQuery::new()
+                .cameras(["test_cam"])
+                .after(done.start_time.offset(-60.0)),
+        )
+        .await
+        .unwrap();
+    for r in &reviews {
+        assert_eq!(r.camera, "test_cam");
+    }
+
+    c.retain_event(&id, false).await.unwrap();
+    c.delete_event(&id).await.unwrap();
+    until("delete", Duration::from_secs(30), || async {
+        match c.event(&id).await {
+            Err(e) if e.is_not_found() => Some(()),
+            _ => None,
+        }
+    })
+    .await;
+    eprintln!("event lifecycle ok: {id}, {} review items", reviews.len());
+}
+
+#[tokio::test]
+async fn recordings() {
+    let Some(url) = env_url("FRIGATE_URL") else {
+        return;
+    };
+    let c = Client::new(&url).unwrap();
+    let recs = until("recordings", Duration::from_secs(120), || async {
+        c.recordings("test_cam", None, None)
+            .await
+            .ok()
+            .filter(|r| !r.is_empty())
+    })
+    .await;
+    assert!(recs[0].end_time.0 > recs[0].start_time.0);
+    assert!(recs[0].duration > 0.0);
+
+    let days = c.recordings_summary("test_cam", None).await.unwrap();
+    assert!(!days.is_empty());
+    assert!(!days[0].hours.is_empty());
+    assert_eq!(days[0].day.len(), 10);
+    let all = c.recording_days(&["test_cam"], Some("utc")).await.unwrap();
+    assert!(all.contains(&days[0].day));
+
+    let start = recs[0].start_time;
+    let clip = c
+        .recording_clip("test_cam", start, Timestamp(recs[0].end_time.0))
+        .await
+        .unwrap();
+    let bytes = clip.bytes().await.unwrap();
+    assert!(bytes.len() > 1000, "clip {} bytes", bytes.len());
+    eprintln!(
+        "recordings ok: {} segments, clip {} bytes",
+        recs.len(),
+        bytes.len()
+    );
+}
+
+#[tokio::test]
+async fn auth_port() {
+    let Some(url) = env_url("FRIGATE_AUTH_URL") else {
+        return;
+    };
+    let user = std::env::var("FRIGATE_USER").unwrap();
+    let password = std::env::var("FRIGATE_PASSWORD").unwrap();
+    // 8971 serves a self-signed certificate.
+    let http = || {
+        frigate_client::reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap()
+    };
+
+    let anon = Client::builder(&url).http_client(http()).build().unwrap();
+    assert!(anon.stats().await.unwrap_err().is_unauthorized());
+
+    let c = Client::builder(&url)
+        .http_client(http())
+        .login(&user, &password)
+        .build()
+        .unwrap();
+    let (names, version) = tokio::join!(c.camera_names(), c.version());
+    assert_eq!(names.unwrap(), ["test_cam"]);
+    assert!(!version.unwrap().is_empty());
+    let token = c.token().expect("token after login");
+
+    let again = Client::builder(&url)
+        .http_client(http())
+        .token(token)
+        .build()
+        .unwrap();
+    assert_eq!(again.camera_names().await.unwrap(), ["test_cam"]);
+
+    let wrong = anon.login(&user, "wrong-password-123").await.unwrap_err();
+    assert!(wrong.is_unauthorized(), "{wrong}");
+    eprintln!("auth port ok");
+}

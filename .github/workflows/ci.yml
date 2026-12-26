@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features native-tls -- -D warnings
+      - run: cargo clippy --lib --no-default-features -- -D warnings
+
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --all-targets
+      - run: cargo test --doc
+
+  native-tls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --no-default-features --features native-tls
+
+  doc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      # Resolver 3 (edition 2024) picks dependency versions that support 1.85.
+      # Library only: dev-dependencies may need a newer compiler.
+      - run: cargo check --lib
+      - run: cargo check --lib --no-default-features --features native-tls
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package
+
+  integration:
+    runs-on: ubuntu-latest
+    env:
+      FRIGATE_URL: http://127.0.0.1:5000
+      FRIGATE_AUTH_URL: https://127.0.0.1:8971
+      FRIGATE_USER: citest
+      FRIGATE_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build tests
+        run: cargo test --test integration --no-run
+      - name: Start Frigate
+        run: |
+          pw=$(openssl rand -hex 16)
+          echo "::add-mask::$pw"
+          echo "FRIGATE_PASSWORD=$pw" >> "$GITHUB_ENV"
+          mkdir -p /tmp/frigate/config /tmp/frigate/media
+          cp integration/config.yml /tmp/frigate/config/config.yml
+          docker run -d --name frigate --shm-size=256m \
+            -p 5000:5000 -p 8971:8971 \
+            -v /tmp/frigate/config:/config -v /tmp/frigate/media:/media/frigate \
+            ghcr.io/blakeblackshear/frigate:0.18.4
+          ready=
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:5000/api/version; then echo; ready=1; break; fi
+            sleep 2
+          done
+          if [ -z "$ready" ]; then docker logs frigate 2>&1 | grep -iv password | tail -100; exit 1; fi
+          curl -fsS -o /dev/null -X POST -H 'content-type: application/json' \
+            -d "{\"username\":\"$FRIGATE_USER\",\"password\":\"$pw\",\"role\":\"viewer\"}" \
+            http://127.0.0.1:5000/api/users
+      - name: Integration tests
+        run: cargo test --test integration -- --nocapture --test-threads=1
+      - name: Frigate logs
+        if: failure()
+        run: |
+          docker logs frigate 2>&1 | grep -iv 'password\|"GET /api\|"POST /api\|"PUT /api\|"DELETE /api\|peewee' | tail -100
+          docker exec frigate sh -c 'ls -laR /tmp/cache /media/frigate/recordings 2>&1 | head -60'

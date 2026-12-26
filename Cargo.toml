@@ -1,0 +1,38 @@
+[package]
+name = "frigate-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Unofficial async Rust client for the Frigate NVR HTTP API: events, review items, recordings, snapshots, stats"
+license = "Apache-2.0"
+repository = "https://github.com/happyx94/frigate-client-rs"
+documentation = "https://docs.rs/frigate-client"
+readme = "README.md"
+keywords = ["frigate", "nvr", "camera", "api", "client"]
+categories = ["api-bindings", "multimedia::video", "web-programming::http-client"]
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE", "CHANGELOG.md"]
+
+[features]
+default = ["rustls"]
+## TLS through rustls with the platform certificate verifier.
+rustls = ["reqwest/rustls"]
+## TLS through the system native-tls library (OpenSSL, Secure Transport, SChannel).
+native-tls = ["reqwest/native-tls"]
+
+[dependencies]
+bytes = "1"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "http2", "charset", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+
+[package.metadata.docs.rs]
+all-features = false
+features = ["rustls"]
