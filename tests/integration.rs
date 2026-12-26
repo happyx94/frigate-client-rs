@@ -148,6 +148,9 @@ async fn manual_event_lifecycle() {
     for r in &reviews {
         assert_eq!(r.camera, "test_cam");
     }
+    if let Some(r) = reviews.first() {
+        assert_eq!(c.review(&r.id).await.unwrap().id, r.id);
+    }
 
     c.retain_event(&id, false).await.unwrap();
     c.delete_event(&id).await.unwrap();

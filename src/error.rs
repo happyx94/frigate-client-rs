@@ -36,6 +36,9 @@ pub enum Error {
     /// A bad base URL or builder setting.
     #[error("frigate: {0}")]
     Config(String),
+    /// A shared re-login run by another task failed without an HTTP status.
+    #[error("frigate: login failed: {0}")]
+    LoginFailed(String),
     /// Login returned 2xx but no token cookie.
     #[error("frigate: login succeeded but no token cookie came back")]
     NoToken,

@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::client::{Client, Query, push_bool, push_list, seg};
+use crate::client::{Client, Query, pairs, push_bool, push_list, seg};
 use crate::error::{Error, Result};
 use crate::types::{Attribute, Timestamp, nullable, sub_label};
 
@@ -373,7 +373,7 @@ impl CreateEvent {
         if self.open {
             b["duration"] = serde_json::Value::Null;
         } else if let Some(d) = self.duration.filter(|d| !d.is_zero()) {
-            b["duration"] = json!(d.as_secs() + u64::from(d.subsec_nanos() > 0));
+            b["duration"] = json!(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)));
         }
         if let Some(d) = self.pre_capture.filter(|d| d.as_secs() > 0) {
             b["pre_capture"] = json!(d.as_secs());
@@ -385,18 +385,18 @@ impl CreateEvent {
 impl Client {
     /// Lists tracked objects, newest first unless [`EventsQuery::sort`] says otherwise.
     pub async fn events(&self, q: &EventsQuery) -> Result<Vec<Event>> {
-        let list: Option<Vec<Event>> = self.get_json("/events", &q.to_query()).await?;
+        let list: Option<Vec<Event>> = self.get_json("/events", &pairs(&q.to_query())).await?;
         Ok(list.unwrap_or_default())
     }
 
     /// One tracked object by ID.
     pub async fn event(&self, id: &str) -> Result<Event> {
-        self.get_json(&format!("/events/{}", seg(id)), &[]).await
+        self.get_json(&format!("/events/{}", seg(id)?), &[]).await
     }
 
     /// Deletes a tracked object and its media.
     pub async fn delete_event(&self, id: &str) -> Result<()> {
-        self.action(Method::DELETE, &format!("/events/{}", seg(id)), None::<&()>)
+        self.action(Method::DELETE, &format!("/events/{}", seg(id)?), None)
             .await
             .map(drop)
     }
@@ -410,7 +410,7 @@ impl Client {
         }
         self.action(
             Method::POST,
-            &format!("/events/{}/sub_label", seg(id)),
+            &format!("/events/{}/sub_label", seg(id)?),
             Some(&body),
         )
         .await
@@ -422,7 +422,7 @@ impl Client {
         let body = json!({ "description": description });
         self.action(
             Method::POST,
-            &format!("/events/{}/description", seg(id)),
+            &format!("/events/{}/description", seg(id)?),
             Some(&body),
         )
         .await
@@ -432,7 +432,7 @@ impl Client {
     /// Marks a tracked object to be kept forever, or clears the mark.
     pub async fn retain_event(&self, id: &str, retain: bool) -> Result<()> {
         let method = if retain { Method::POST } else { Method::DELETE };
-        self.action(method, &format!("/events/{}/retain", seg(id)), None::<&()>)
+        self.action(method, &format!("/events/{}/retain", seg(id)?), None)
             .await
             .map(drop)
     }
@@ -444,12 +444,12 @@ impl Client {
         label: &str,
         opts: &CreateEvent,
     ) -> Result<String> {
-        let path = format!("/events/{}/{}/create", seg(camera), seg(label));
+        let path = format!("/events/{}/{}/create", seg(camera)?, seg(label)?);
         let v = self.action(Method::POST, &path, Some(&opts.body())).await?;
         v.get("event_id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| Error::Rejected("create event: no event_id in response".into()))
+            .ok_or_else(|| Error::Rejected("create event: no event_id in the response".into()))
     }
 
     /// Ends a manual event. `None` means now.
@@ -457,7 +457,7 @@ impl Client {
         let body = json!({ "end_time": end.map(|t| t.0) });
         self.action(
             Method::PUT,
-            &format!("/events/{}/end", seg(id)),
+            &format!("/events/{}/end", seg(id)?),
             Some(&body),
         )
         .await

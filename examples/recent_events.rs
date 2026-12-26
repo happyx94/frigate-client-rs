@@ -30,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         if ev.has_snapshot {
             let jpg = frigate
-                .event_snapshot(&ev.id, &SnapshotOptions::new().bounding_box())
+                .event_snapshot(&ev.id, &SnapshotOptions::new().bounding_box(true))
                 .await?;
             std::fs::write(format!("{}.jpg", ev.id.replace(['/', '\\'], "_")), &jpg)?;
         }

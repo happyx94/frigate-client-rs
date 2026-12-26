@@ -34,16 +34,17 @@ impl Timestamp {
     }
 
     /// The timestamp as a [`SystemTime`], rounded to the microsecond, which is the precision Frigate
-    /// works in.
-    pub fn to_system_time(self) -> SystemTime {
+    /// works in. `None` when it is not finite or out of the platform's range.
+    pub fn to_system_time(self) -> Option<SystemTime> {
         let micros = (self.0 * 1e6).round();
-        if !micros.is_finite() {
-            return UNIX_EPOCH;
+        if !micros.is_finite() || micros.abs() >= u64::MAX as f64 {
+            return None;
         }
+        let d = Duration::from_micros(micros.abs() as u64);
         if micros >= 0.0 {
-            UNIX_EPOCH + Duration::from_micros(micros as u64)
+            UNIX_EPOCH.checked_add(d)
         } else {
-            UNIX_EPOCH - Duration::from_micros((-micros) as u64)
+            UNIX_EPOCH.checked_sub(d)
         }
     }
 
@@ -59,12 +60,6 @@ impl From<SystemTime> for Timestamp {
             Ok(d) => Timestamp(d.as_secs_f64()),
             Err(e) => Timestamp(-e.duration().as_secs_f64()),
         }
-    }
-}
-
-impl From<Timestamp> for SystemTime {
-    fn from(t: Timestamp) -> Self {
-        t.to_system_time()
     }
 }
 
@@ -188,7 +183,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// How Frigate ranks a review item.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Severity {
@@ -196,7 +191,7 @@ pub enum Severity {
     Alert,
     /// Shown under Detections.
     Detection,
-    /// A value this version of the crate does not know.
+    /// A value this version of the crate does not know. Never sent in a query.
     #[serde(other)]
     Unknown,
 }
@@ -225,6 +220,9 @@ pub struct Attribute {
     /// Detection score, 0 to 1.
     #[serde(default, deserialize_with = "nullable")]
     pub score: f64,
+    /// Fields not listed above.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Decodes `null` as the type's default.
@@ -295,14 +293,16 @@ mod tests {
             "1734567890.123456"
         );
         assert_eq!(Timestamp(1734567890.0).to_string(), "1734567890");
-        let t = Timestamp(1734567890.123456).to_system_time();
+        let t = Timestamp(1734567890.123456).to_system_time().unwrap();
         let back = Timestamp::from(t);
         assert!((back.0 - 1734567890.123456).abs() < 1e-6);
         assert_eq!(
             Timestamp(-1.5).to_system_time(),
-            UNIX_EPOCH - Duration::from_millis(1500)
+            Some(UNIX_EPOCH - Duration::from_millis(1500))
         );
-        assert_eq!(Timestamp(f64::NAN).to_system_time(), UNIX_EPOCH);
+        assert_eq!(Timestamp(f64::NAN).to_system_time(), None);
+        assert_eq!(Timestamp(1e300).to_system_time(), None);
+        let _ = Timestamp(-2e10).to_system_time();
         assert!(Timestamp::default().is_zero());
     }
 

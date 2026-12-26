@@ -77,6 +77,9 @@ pub struct StorageStats {
     /// Filesystem type, such as `ext4` or `tmpfs`.
     #[serde(default, deserialize_with = "nullable")]
     pub mount_type: String,
+    /// Fields not listed above, such as `min_shm` on `/dev/shm`.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One entry of `stats.cameras`.
@@ -140,7 +143,7 @@ impl Client {
     /// The Frigate version, such as `0.18.4-e078001`.
     pub async fn version(&self) -> Result<String> {
         let body = self
-            .request(Method::GET, "/version", &[], None::<&()>)
+            .request(Method::GET, "/version", &[])
             .await?
             .bytes()
             .await?;

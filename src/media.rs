@@ -1,22 +1,23 @@
 use bytes::Bytes;
 use reqwest::Method;
 
-use crate::client::{Client, Query, seg};
+use crate::client::{Client, Query, pairs, push_bool, seg};
 use crate::error::Result;
 use crate::types::Timestamp;
 
-/// Options for [`Client::event_snapshot`] and [`Client::latest_frame`]. Unset fields use Frigate's
-/// defaults.
+/// Options for [`Client::event_snapshot`] and [`Client::latest_frame`]. Unset fields are left out
+/// of the request, so Frigate uses the camera's `snapshots` config for event snapshots (where the
+/// bounding box is on by default) and its own defaults for the latest frame.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 #[must_use]
 pub struct SnapshotOptions {
-    /// Draw the object box.
-    pub bounding_box: bool,
-    /// Draw the timestamp.
-    pub timestamp: bool,
+    /// Draw the object box, or turn it off.
+    pub bounding_box: Option<bool>,
+    /// Draw the timestamp, or turn it off.
+    pub timestamp: Option<bool>,
     /// Crop to the object (event snapshots only).
-    pub crop: bool,
+    pub crop: Option<bool>,
     /// Resize to this height in pixels.
     pub height: Option<u32>,
     /// JPEG quality, 1 to 100.
@@ -24,23 +25,23 @@ pub struct SnapshotOptions {
 }
 
 impl SnapshotOptions {
-    /// Frigate's defaults.
+    /// Nothing set: the camera's config decides.
     pub fn new() -> Self {
         Self::default()
     }
-    /// Draw the object box.
-    pub fn bounding_box(mut self) -> Self {
-        self.bounding_box = true;
+    /// Draw the object box, or not.
+    pub fn bounding_box(mut self, on: bool) -> Self {
+        self.bounding_box = Some(on);
         self
     }
-    /// Draw the timestamp.
-    pub fn timestamp(mut self) -> Self {
-        self.timestamp = true;
+    /// Draw the timestamp, or not.
+    pub fn timestamp(mut self, on: bool) -> Self {
+        self.timestamp = Some(on);
         self
     }
-    /// Crop to the object.
-    pub fn crop(mut self) -> Self {
-        self.crop = true;
+    /// Crop to the object, or not.
+    pub fn crop(mut self, on: bool) -> Self {
+        self.crop = Some(on);
         self
     }
     /// Resize to this height.
@@ -56,14 +57,10 @@ impl SnapshotOptions {
 
     fn to_query(&self, crop: bool) -> Query {
         let mut q = Query::new();
-        if self.bounding_box {
-            q.push(("bbox", "1".into()));
-        }
-        if self.timestamp {
-            q.push(("timestamp", "1".into()));
-        }
-        if crop && self.crop {
-            q.push(("crop", "1".into()));
+        push_bool(&mut q, "bbox", self.bounding_box);
+        push_bool(&mut q, "timestamp", self.timestamp);
+        if crop {
+            push_bool(&mut q, "crop", self.crop);
         }
         if let Some(h) = self.height {
             q.push(("height", h.to_string()));
@@ -103,25 +100,25 @@ impl Client {
     /// when the event has no snapshot.
     pub async fn event_snapshot(&self, id: &str, opts: &SnapshotOptions) -> Result<Bytes> {
         self.get_bytes(
-            &format!("/events/{}/snapshot.jpg", seg(id)),
-            &opts.to_query(true),
+            &format!("/events/{}/snapshot.jpg", seg(id)?),
+            &pairs(&opts.to_query(true)),
         )
         .await
     }
 
     /// URL of an event snapshot, for links in notifications. Viewing it needs the same auth as the
     /// API.
-    pub fn snapshot_url(&self, id: &str, opts: &SnapshotOptions) -> String {
-        self.url(
-            &format!("/events/{}/snapshot.jpg", seg(id)),
-            &opts.to_query(true),
-        )
+    pub fn snapshot_url(&self, id: &str, opts: &SnapshotOptions) -> Result<String> {
+        Ok(self.url(
+            &format!("/events/{}/snapshot.jpg", seg(id)?),
+            &pairs(&opts.to_query(true)),
+        ))
     }
 
     /// The small thumbnail of a tracked object.
     pub async fn event_thumbnail(&self, id: &str, format: ThumbnailFormat) -> Result<Bytes> {
         self.get_bytes(
-            &format!("/events/{}/thumbnail.{}", seg(id), format.ext()),
+            &format!("/events/{}/thumbnail.{}", seg(id)?, format.ext()),
             &[],
         )
         .await
@@ -131,29 +128,19 @@ impl Client {
     /// [`bytes_stream`](reqwest::Response::bytes_stream) or read with
     /// [`bytes`](reqwest::Response::bytes).
     pub async fn event_clip(&self, id: &str) -> Result<reqwest::Response> {
-        self.request(
-            Method::GET,
-            &format!("/events/{}/clip.mp4", seg(id)),
-            &[],
-            None::<&()>,
-        )
-        .await
+        self.request(Method::GET, &format!("/events/{}/clip.mp4", seg(id)?), &[])
+            .await
     }
 
     /// URL of an event clip.
-    pub fn clip_url(&self, id: &str) -> String {
-        self.url(&format!("/events/{}/clip.mp4", seg(id)), &[])
+    pub fn clip_url(&self, id: &str) -> Result<String> {
+        Ok(self.url(&format!("/events/{}/clip.mp4", seg(id)?), &[]))
     }
 
     /// The MP4 clip of a review item, as a response to stream.
     pub async fn review_clip(&self, id: &str) -> Result<reqwest::Response> {
-        self.request(
-            Method::GET,
-            &format!("/review/{}/clip.mp4", seg(id)),
-            &[],
-            None::<&()>,
-        )
-        .await
+        self.request(Method::GET, &format!("/review/{}/clip.mp4", seg(id)?), &[])
+            .await
     }
 
     /// An MP4 of a camera's recordings between two times, as a response to stream.
@@ -163,15 +150,15 @@ impl Client {
         start: Timestamp,
         end: Timestamp,
     ) -> Result<reqwest::Response> {
-        let path = format!("/{}/start/{start}/end/{end}/clip.mp4", seg(camera));
-        self.request(Method::GET, &path, &[], None::<&()>).await
+        let path = format!("/{}/start/{start}/end/{end}/clip.mp4", seg(camera)?);
+        self.request(Method::GET, &path, &[]).await
     }
 
-    /// The most recent JPEG frame from a camera. `crop` is ignored here.
+    /// The most recent JPEG frame from a camera. `crop` is not sent here.
     pub async fn latest_frame(&self, camera: &str, opts: &SnapshotOptions) -> Result<Bytes> {
         self.get_bytes(
-            &format!("/{}/latest.jpg", seg(camera)),
-            &opts.to_query(false),
+            &format!("/{}/latest.jpg", seg(camera)?),
+            &pairs(&opts.to_query(false)),
         )
         .await
     }
@@ -187,15 +174,25 @@ mod tests {
         assert_eq!(
             c.snapshot_url(
                 "1.5-ab",
-                &SnapshotOptions::new().bounding_box().crop().height(200)
-            ),
-            "http://h:5000/api/events/1.5-ab/snapshot.jpg?bbox=1&crop=1&height=200"
+                &SnapshotOptions::new()
+                    .bounding_box(false)
+                    .crop(true)
+                    .height(200)
+            )
+            .unwrap(),
+            "http://h:5000/api/events/1.5-ab/snapshot.jpg?bbox=0&crop=1&height=200"
         );
-        assert_eq!(c.clip_url("x y"), "http://h:5000/api/events/x%20y/clip.mp4");
         assert_eq!(
-            c.recording_clip_url("cam", Timestamp(10.0), Timestamp(20.5)),
+            c.clip_url("x y").unwrap(),
+            "http://h:5000/api/events/x%20y/clip.mp4"
+        );
+        assert!(c.clip_url("..").is_err());
+        assert_eq!(
+            c.recording_clip_url("cam", Timestamp(10.0), Timestamp(20.5))
+                .unwrap(),
             "http://h:5000/api/cam/start/10/end/20.5/clip.mp4"
         );
-        assert!(SnapshotOptions::new().crop().to_query(false).is_empty());
+        assert!(SnapshotOptions::new().crop(true).to_query(false).is_empty());
+        assert!(SnapshotOptions::new().to_query(true).is_empty());
     }
 }

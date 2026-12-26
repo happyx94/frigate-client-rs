@@ -1,5 +1,6 @@
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -36,9 +37,18 @@ const PATH: &AsciiSet = &CONTROLS
 /// Characters escaped inside one path segment, such as an event ID or a camera name.
 const SEGMENT: &AsciiSet = &PATH.add(b'/').add(b'%').add(b';').add(b'[').add(b']');
 
-/// Escapes one path segment.
-pub(crate) fn seg(s: &str) -> String {
-    utf8_percent_encode(s, SEGMENT).to_string()
+/// Escapes one path segment, such as an event ID or a camera name. Empty, `.` and `..` are
+/// refused, since they would change which endpoint is called.
+pub(crate) fn seg(s: &str) -> Result<String> {
+    if s.is_empty() || s == "." || s == ".." {
+        return Err(Error::Config(format!("bad ID or name {s:?}")));
+    }
+    Ok(utf8_percent_encode(s, SEGMENT).to_string())
+}
+
+/// Borrows owned query pairs.
+pub(crate) fn pairs<'a>(q: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    q.iter().map(|(k, v)| (*k, v.as_str())).collect()
 }
 
 /// Query parameters as name and value pairs.
@@ -62,6 +72,9 @@ struct Inner {
     basic: Option<(String, Option<String>)>,
     token: RwLock<Option<String>>,
     login_lock: tokio::sync::Mutex<()>,
+    /// Bumped after every shared re-login, with its error if it failed.
+    login_gen: AtomicU64,
+    login_err: Mutex<Option<(Option<StatusCode>, String)>>,
 }
 
 impl fmt::Debug for Client {
@@ -101,7 +114,8 @@ impl fmt::Debug for ClientBuilder {
 
 impl ClientBuilder {
     /// Uses your own reqwest client, for proxies, custom roots or timeouts. [`timeout`](Self::timeout)
-    /// is ignored then.
+    /// is ignored then, and redirects follow your client's policy. The default client only follows
+    /// redirects to the same scheme, host and port, so credentials stay with Frigate.
     ///
     /// Frigate's authenticated port (8971) serves a self-signed certificate by default. Either put a
     /// real certificate in front of it, or build a client with
@@ -180,7 +194,7 @@ impl ClientBuilder {
             None => {
                 let mut b = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(10))
-                    .redirect(reqwest::redirect::Policy::limited(5));
+                    .redirect(same_origin_redirects());
                 if let Some(t) = self.timeout {
                     b = b.timeout(t);
                 }
@@ -197,6 +211,8 @@ impl ClientBuilder {
                 basic: self.basic,
                 token: RwLock::new(self.token),
                 login_lock: tokio::sync::Mutex::new(()),
+                login_gen: AtomicU64::new(0),
+                login_err: Mutex::new(None),
             }),
         })
     }
@@ -277,9 +293,10 @@ impl Client {
     }
 
     /// The absolute URL for an API path such as `/events/<id>/snapshot.jpg`, handy for links in
-    /// notifications. Spaces and other characters that can't appear in a path are escaped for you.
-    /// `/` and `%` are kept as they are, so escape a segment that contains them yourself.
-    pub fn url(&self, path: &str, query: &[(&str, String)]) -> String {
+    /// notifications. Spaces and other characters that can't appear in a path are escaped for you,
+    /// including `?`, so pass query parameters in `query`. `/` and `%` are kept as they are, so
+    /// escape a segment that contains them yourself.
+    pub fn url(&self, path: &str, query: &[(&str, &str)]) -> String {
         let mut s = self.inner.base.as_str().to_owned();
         if !path.starts_with('/') {
             s.push('/');
@@ -287,8 +304,7 @@ impl Client {
         s.extend(utf8_percent_encode(path, PATH));
         if !query.is_empty() {
             let mut ser = reqwest::Url::parse("http://x/").expect("static URL");
-            ser.query_pairs_mut()
-                .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+            ser.query_pairs_mut().extend_pairs(query.iter().copied());
             s.push('?');
             s.push_str(ser.query().unwrap_or_default());
         }
@@ -318,28 +334,44 @@ impl Client {
     }
 
     /// Sends a request to an API path such as `/events` and returns the response when the status is
-    /// 2xx. `body`, when given, is sent as JSON. Use it for endpoints this crate does not wrap, or to
-    /// stream a large download with [`reqwest::Response::bytes_stream`].
-    pub async fn request<B: Serialize + ?Sized>(
+    /// 2xx. Use it for endpoints this crate does not wrap, or to stream a large download with
+    /// [`reqwest::Response::bytes_stream`].
+    pub async fn request(
         &self,
         method: Method,
         path: &str,
-        query: &[(&str, String)],
-        body: Option<&B>,
+        query: &[(&str, &str)],
     ) -> Result<reqwest::Response> {
-        let raw = match body {
-            Some(b) => Some(Bytes::from(serde_json::to_vec(b).map_err(|e| {
-                Error::Decode {
-                    context: format!("encode {method} {path}"),
-                    source: e,
-                }
-            })?)),
-            None => None,
-        };
+        self.send(method, path, query, None).await
+    }
+
+    /// Like [`request`](Self::request), with `body` sent as JSON.
+    pub async fn request_json<B: Serialize + ?Sized>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: &B,
+    ) -> Result<reqwest::Response> {
+        let raw = serde_json::to_vec(body).map_err(|e| Error::Decode {
+            context: format!("encode {method} {path}"),
+            source: e,
+        })?;
+        self.send(method, path, query, Some(Bytes::from(raw))).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Bytes>,
+    ) -> Result<reqwest::Response> {
         let url = self.url(path, query);
         let mut attempt = 0;
         loop {
             let sent = self.token();
+            let generation = self.inner.login_gen.load(Ordering::SeqCst);
             let mut req = self
                 .inner
                 .http
@@ -350,7 +382,7 @@ impl Client {
             } else if let Some(t) = &sent {
                 req = req.bearer_auth(t);
             }
-            if let Some(b) = &raw {
+            if let Some(b) = &body {
                 req = req
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(b.clone());
@@ -362,7 +394,8 @@ impl Client {
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 if let Some((user, pass)) = &self.inner.login {
                     drop(resp);
-                    self.relogin(sent.as_deref(), user, pass).await?;
+                    self.relogin(generation, sent.as_deref(), user, pass)
+                        .await?;
                     attempt += 1;
                     continue;
                 }
@@ -371,34 +404,78 @@ impl Client {
         }
     }
 
-    /// Logs in after a 401, unless another task already replaced the rejected token.
-    async fn relogin(&self, rejected: Option<&str>, user: &str, pass: &str) -> Result<()> {
+    /// Logs in after a 401. Tasks that hit 401 together share one login: if another task logged in
+    /// while this one waited, its result is reused, so a wrong password costs one failed login, not
+    /// one per task. Frigate rate limits failed logins.
+    async fn relogin(
+        &self,
+        generation: u64,
+        rejected: Option<&str>,
+        user: &str,
+        pass: &str,
+    ) -> Result<()> {
         let _guard = self.inner.login_lock.lock().await;
+        if self.inner.login_gen.load(Ordering::SeqCst) != generation {
+            let err = self
+                .inner
+                .login_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return match err {
+                None => Ok(()),
+                Some((Some(status), msg)) => Err(Error::Api {
+                    status,
+                    message: Some(msg),
+                    body: Bytes::new(),
+                }),
+                Some((None, msg)) => Err(Error::LoginFailed(msg)),
+            };
+        }
         if let Some(t) = self.token() {
             if Some(t.as_str()) != rejected {
                 return Ok(());
             }
         }
-        self.login(user, pass).await.map(|_| ())
+        let res = self.login(user, pass).await.map(drop);
+        *self
+            .inner
+            .login_err
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = match &res {
+            Ok(()) => None,
+            Err(Error::Api {
+                status, message, ..
+            }) => Some((
+                Some(*status),
+                message.clone().unwrap_or_else(|| "login failed".into()),
+            )),
+            Err(e) => Some((e.status(), e.to_string())),
+        };
+        self.inner.login_gen.fetch_add(1, Ordering::SeqCst);
+        res
     }
 
     /// Fetches an API path and decodes the JSON body. Use it for endpoints this crate does not wrap.
     pub async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
-        query: &[(&str, String)],
+        query: &[(&str, &str)],
     ) -> Result<T> {
-        self.send_json(Method::GET, path, query, None::<&()>).await
+        self.send_json(Method::GET, path, query, None).await
     }
 
-    pub(crate) async fn send_json<T: DeserializeOwned, B: Serialize + ?Sized>(
+    pub(crate) async fn send_json<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
-        query: &[(&str, String)],
-        body: Option<&B>,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
     ) -> Result<T> {
-        let resp = self.request(method.clone(), path, query, body).await?;
+        let resp = match body {
+            Some(b) => self.request_json(method.clone(), path, query, b).await?,
+            None => self.send(method.clone(), path, query, None).await?,
+        };
         let bytes = resp.bytes().await?;
         serde_json::from_slice(&bytes).map_err(|e| Error::Decode {
             context: format!("{method} {path}"),
@@ -407,11 +484,11 @@ impl Client {
     }
 
     /// Calls a write endpoint that answers `{"success": bool, "message": string}`.
-    pub(crate) async fn action<B: Serialize + ?Sized>(
+    pub(crate) async fn action(
         &self,
         method: Method,
         path: &str,
-        body: Option<&B>,
+        body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         let v: serde_json::Value = self.send_json(method, path, &[], body).await?;
         if v.get("success").and_then(serde_json::Value::as_bool) == Some(false) {
@@ -425,13 +502,32 @@ impl Client {
         Ok(v)
     }
 
-    pub(crate) async fn get_bytes(&self, path: &str, query: &[(&str, String)]) -> Result<Bytes> {
+    pub(crate) async fn get_bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Bytes> {
         Ok(self
-            .request(Method::GET, path, query, None::<&()>)
+            .request(Method::GET, path, query)
             .await?
             .bytes()
             .await?)
     }
+}
+
+/// Follows up to 5 redirects, only within the same scheme, host and port, so the token, basic auth
+/// and login body never go anywhere else.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let first = &attempt.previous()[0];
+        let next = attempt.url();
+        if next.scheme() != first.scheme()
+            || next.host_str() != first.host_str()
+            || next.port_or_known_default() != first.port_or_known_default()
+        {
+            attempt.stop()
+        } else if attempt.previous().len() > 5 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 async fn api_error(mut resp: reqwest::Response) -> Error {
@@ -542,17 +638,21 @@ mod tests {
         assert_eq!(c.url("/events", &[]), "http://h:5000/api/events");
         assert_eq!(c.url("version", &[]), "http://h:5000/api/version");
         assert_eq!(
-            c.url(
-                "/my cam/latest.jpg",
-                &[("h", "180".into()), ("q", "a b&c".into())]
-            ),
+            c.url("/my cam/latest.jpg", &[("h", "180"), ("q", "a b&c")]),
             "http://h:5000/api/my%20cam/latest.jpg?h=180&q=a+b%26c"
         );
         assert_eq!(
-            c.url(&format!("/events/{}", seg("a/b%c d")), &[]),
+            c.url(&format!("/events/{}", seg("a/b%c d").unwrap()), &[]),
             "http://h:5000/api/events/a%2Fb%25c%20d"
         );
-        assert_eq!(seg("1734567890.123456-abc123"), "1734567890.123456-abc123");
+        assert_eq!(
+            seg("1734567890.123456-abc123").unwrap(),
+            "1734567890.123456-abc123"
+        );
+        assert_eq!(seg(".x").unwrap(), ".x");
+        for bad in ["", ".", ".."] {
+            assert!(seg(bad).is_err());
+        }
     }
 
     #[test]

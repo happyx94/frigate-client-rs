@@ -43,7 +43,7 @@ async fn main() -> frigate_client::Result<()> {
         .has_snapshot(true);
     for ev in frigate.events(&q).await? {
         let jpg = frigate
-            .event_snapshot(&ev.id, &SnapshotOptions::new().crop())
+            .event_snapshot(&ev.id, &SnapshotOptions::new().crop(true))
             .await?;
         println!("{} {} on {}: {} bytes", ev.id, ev.label, ev.camera, jpg.len());
     }
@@ -64,14 +64,16 @@ Frigate's internal port (5000) has no auth. The main port (8971) wants a JWT:
 - `.basic_auth(user, password)` is for a reverse proxy that wants it.
 
 Port 8971 uses a self-signed certificate out of the box. Put a real one in
-front of it, or pass your own reqwest client with `.http_client(...)`.
+front of it, or pass your own reqwest client with `.http_client(...)`. The
+default client only follows redirects to the same scheme, host and port, so
+the token and password never go anywhere else.
 
 ### Errors
 
 Failed calls return `frigate_client::Error`. Non-2xx responses keep the status
 and Frigate's message:
 
-```rust
+```rust,ignore
 match frigate.event(id).await {
     Err(e) if e.is_not_found() => println!("gone"),
     Err(e) => return Err(e),
@@ -96,7 +98,8 @@ so you can stream it with `bytes_stream()` instead of holding the MP4 in memory.
 | Anything else | `get_json`, `request` |
 
 Response types keep fields this version doesn't know about in `extra`, so a new
-Frigate release doesn't break decoding.
+Frigate release doesn't break decoding. Times are `Timestamp` (Unix seconds as
+`f64`, like Frigate) and convert to and from `SystemTime`.
 
 ## License
 

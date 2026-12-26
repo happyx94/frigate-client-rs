@@ -15,7 +15,7 @@
 //!     .after(Timestamp::now().offset(-3600.0))
 //!     .has_snapshot(true);
 //! for ev in frigate.events(&q).await? {
-//!     let jpg = frigate.event_snapshot(&ev.id, &SnapshotOptions::new().crop()).await?;
+//!     let jpg = frigate.event_snapshot(&ev.id, &SnapshotOptions::new().crop(true)).await?;
 //!     println!("{} {} on {}: {} bytes", ev.id, ev.label, ev.camera, jpg.len());
 //! }
 //! # Ok(())
@@ -41,7 +41,6 @@
 //! platform TLS library.
 
 #![warn(missing_docs)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod client;
 mod error;

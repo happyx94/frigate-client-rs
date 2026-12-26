@@ -2,7 +2,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::client::{Client, Query, push_bool, push_list, seg};
+use crate::client::{Client, Query, pairs, push_bool, push_list, seg};
 use crate::error::{Error, Result};
 use crate::types::{Severity, Timestamp, nullable};
 
@@ -30,7 +30,8 @@ pub struct ReviewSegment {
     /// What was seen.
     #[serde(default, deserialize_with = "nullable")]
     pub data: ReviewData,
-    /// Per user; only set by the REST API.
+    /// Per user. Only filled in by [`Client::reviews`]; [`Client::review`] and
+    /// [`Client::review_for_event`] always leave it false.
     #[serde(default, deserialize_with = "nullable")]
     pub has_been_reviewed: bool,
     /// Fields not listed above.
@@ -78,8 +79,8 @@ pub struct ReviewData {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Filters for [`Client::reviews`]. Frigate returns the last 24 hours when `after` and `before` are
-/// both unset.
+/// Filters for [`Client::reviews`]. `before` defaults to now and `after` to 24 hours before
+/// `before`, so setting only `before` gives the 24 hours up to it.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 #[must_use]
@@ -153,11 +154,17 @@ impl ReviewsQuery {
         push_list(&mut q, "cameras", &self.cameras);
         push_list(&mut q, "labels", &self.labels);
         push_list(&mut q, "zones", &self.zones);
-        if let Some(s) = &self.severity {
+        if let Some(s) = self.severity.filter(|s| *s != Severity::Unknown) {
             q.push(("severity", s.as_str().to_owned()));
         }
         push_bool(&mut q, "reviewed", self.reviewed);
-        if let Some(t) = self.after {
+        // Frigate defaults each bound on its own (after = now - 24h), so a lone `before` in the past
+        // would match nothing.
+        let after = match (self.after, self.before) {
+            (None, Some(b)) => Some(b.offset(-86400.0)),
+            (a, _) => a,
+        };
+        if let Some(t) = after {
             q.push(("after", t.to_string()));
         }
         if let Some(t) = self.before {
@@ -173,18 +180,19 @@ impl ReviewsQuery {
 impl Client {
     /// Lists review items, newest first.
     pub async fn reviews(&self, q: &ReviewsQuery) -> Result<Vec<ReviewSegment>> {
-        let list: Option<Vec<ReviewSegment>> = self.get_json("/review", &q.to_query()).await?;
+        let list: Option<Vec<ReviewSegment>> =
+            self.get_json("/review", &pairs(&q.to_query())).await?;
         Ok(list.unwrap_or_default())
     }
 
     /// One review item by ID.
     pub async fn review(&self, id: &str) -> Result<ReviewSegment> {
-        self.get_json(&format!("/review/{}", seg(id)), &[]).await
+        self.get_json(&format!("/review/{}", seg(id)?), &[]).await
     }
 
     /// The review item that contains a tracked object.
     pub async fn review_for_event(&self, event_id: &str) -> Result<ReviewSegment> {
-        self.get_json(&format!("/review/event/{}", seg(event_id)), &[])
+        self.get_json(&format!("/review/event/{}", seg(event_id)?), &[])
             .await
     }
 
@@ -240,9 +248,12 @@ mod tests {
                 "cameras=a",
                 "severity=alert",
                 "reviewed=0",
+                "after=-86398",
                 "before=2",
                 "limit=5"
             ]
         );
+        let q = ReviewsQuery::new().severity(Severity::Unknown).to_query();
+        assert!(q.is_empty());
     }
 }

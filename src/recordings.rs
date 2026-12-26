@@ -46,6 +46,9 @@ pub struct RecordingDay {
     /// Hours with recordings, newest first.
     #[serde(default, deserialize_with = "nullable")]
     pub hours: Vec<RecordingHour>,
+    /// Fields not listed above.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One hour of a [`RecordingDay`].
@@ -67,11 +70,14 @@ pub struct RecordingHour {
     /// Seconds recorded.
     #[serde(default, deserialize_with = "nullable")]
     pub duration: f64,
+    /// Fields not listed above.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Client {
-    /// Recording segments of one camera between two times. Each bound defaults to the last hour
-    /// before now.
+    /// Recording segments of one camera between two times. `before` defaults to now and `after` to
+    /// one hour before `before`.
     ///
     /// Both bounds are always sent: Frigate's own defaults are fixed when the server starts, so
     /// leaving them out would miss anything recorded since.
@@ -83,9 +89,10 @@ impl Client {
     ) -> Result<Vec<Recording>> {
         let before = before.unwrap_or_else(Timestamp::now);
         let after = after.unwrap_or(before.offset(-3600.0));
-        let q = [("after", after.to_string()), ("before", before.to_string())];
+        let (a, b) = (after.to_string(), before.to_string());
+        let q = [("after", a.as_str()), ("before", b.as_str())];
         let list: Option<Vec<Recording>> = self
-            .get_json(&format!("/{}/recordings", seg(camera)), &q)
+            .get_json(&format!("/{}/recordings", seg(camera)?), &q)
             .await?;
         Ok(list.unwrap_or_default())
     }
@@ -97,9 +104,9 @@ impl Client {
         camera: &str,
         timezone: Option<&str>,
     ) -> Result<Vec<RecordingDay>> {
-        let q = [("timezone", timezone.unwrap_or("utc").to_owned())];
+        let q = [("timezone", timezone.unwrap_or("utc"))];
         let list: Option<Vec<RecordingDay>> = self
-            .get_json(&format!("/{}/recordings/summary", seg(camera)), &q)
+            .get_json(&format!("/{}/recordings/summary", seg(camera)?), &q)
             .await?;
         Ok(list.unwrap_or_default())
     }
@@ -117,8 +124,8 @@ impl Client {
             cameras.join(",")
         };
         let q = [
-            ("cameras", cams),
-            ("timezone", timezone.unwrap_or("utc").to_owned()),
+            ("cameras", cams.as_str()),
+            ("timezone", timezone.unwrap_or("utc")),
         ];
         let days: Option<std::collections::BTreeMap<String, bool>> =
             self.get_json("/recordings/summary", &q).await?;
@@ -130,10 +137,15 @@ impl Client {
     }
 
     /// URL of an MP4 of a camera's recordings between two times.
-    pub fn recording_clip_url(&self, camera: &str, start: Timestamp, end: Timestamp) -> String {
-        self.url(
-            &format!("/{}/start/{start}/end/{end}/clip.mp4", seg(camera)),
+    pub fn recording_clip_url(
+        &self,
+        camera: &str,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<String> {
+        Ok(self.url(
+            &format!("/{}/start/{start}/end/{end}/clip.mp4", seg(camera)?),
             &[],
-        )
+        ))
     }
 }

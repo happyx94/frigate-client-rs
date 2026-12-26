@@ -406,7 +406,7 @@ async fn media() {
         .await;
 
     let got = c
-        .event_snapshot("1.5-ab", &SnapshotOptions::new().crop().quality(70))
+        .event_snapshot("1.5-ab", &SnapshotOptions::new().crop(true).quality(70))
         .await
         .unwrap();
     assert_eq!(&got[..], &jpg[..]);
@@ -417,7 +417,7 @@ async fn media() {
         b"RIFF"
     );
     let frame = c
-        .latest_frame("cam_a", &SnapshotOptions::new().crop().height(180))
+        .latest_frame("cam_a", &SnapshotOptions::new().crop(true).height(180))
         .await
         .unwrap();
     assert_eq!(&frame[..2], &[0xff, 0xd8]);
@@ -606,5 +606,99 @@ async fn base_path_prefix() {
         .mount(&server)
         .await;
     let c = Client::new(&format!("{}/nvr/", server.uri())).unwrap();
+    assert_eq!(c.version().await.unwrap(), "0.18.4");
+}
+
+#[tokio::test]
+async fn failed_login_is_shared() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/login"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"message": "Login failed"}))
+                .set_delay(Duration::from_millis(100)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/stats"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let c = Client::builder(server.uri())
+        .login("u", "bad")
+        .build()
+        .unwrap();
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let c = c.clone();
+            tokio::spawn(async move { c.stats().await })
+        })
+        .collect();
+    for t in tasks {
+        let err = t.await.unwrap().unwrap_err();
+        assert!(err.is_unauthorized(), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn bad_ids_are_refused() {
+    let (server, c) = setup().await;
+    for id in ["", ".", ".."] {
+        assert!(matches!(c.delete_event(id).await, Err(Error::Config(_))));
+        assert!(matches!(c.event(id).await, Err(Error::Config(_))));
+        assert!(matches!(
+            c.latest_frame(id, &SnapshotOptions::new()).await,
+            Err(Error::Config(_))
+        ));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_options_can_turn_things_off() {
+    let (server, c) = setup().await;
+    Mock::given(path("/api/events/e/snapshot.jpg"))
+        .and(query_param("bbox", "0"))
+        .and(query_param("timestamp", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0xff, 0xd8]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let opts = SnapshotOptions::new().bounding_box(false).timestamp(true);
+    c.event_snapshot("e", &opts).await.unwrap();
+}
+
+#[tokio::test]
+async fn redirect_to_other_host_is_not_followed() {
+    let other = MockServer::start().await;
+    Mock::given(path("/api/stats"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&other)
+        .await;
+    let server = MockServer::start().await;
+    Mock::given(path("/api/stats"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .append_header("location", format!("{}/api/stats", other.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/version"))
+        .respond_with(ResponseTemplate::new(302).append_header("location", "/api/v2"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("0.18.4"))
+        .mount(&server)
+        .await;
+    let c = Client::builder(server.uri())
+        .token("t.o.k")
+        .build()
+        .unwrap();
+    let err = c.stats().await.unwrap_err();
+    assert_eq!(err.status().map(|s| s.as_u16()), Some(307));
     assert_eq!(c.version().await.unwrap(), "0.18.4");
 }
