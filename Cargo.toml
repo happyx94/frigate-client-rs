@@ -1,6 +1,6 @@
 [package]
 name = "frigate-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Unofficial async Rust client for the Frigate NVR HTTP API: events, review items, recordings, snapshots, stats"
@@ -20,6 +20,7 @@ rustls = ["reqwest/rustls"]
 native-tls = ["reqwest/native-tls"]
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "http2", "charset", "stream"] }

@@ -19,7 +19,7 @@ and [frigate-client](https://github.com/happyx94/frigate-client-js) for TypeScri
 
 ```toml
 [dependencies]
-frigate-client = "0.1"
+frigate-client = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -67,6 +67,85 @@ Port 8971 uses a self-signed certificate out of the box. Put a real one in
 front of it, or pass your own reqwest client with `.http_client(...)`. The
 default client only follows redirects to the same scheme, host and port, so
 the token and password never go anywhere else.
+
+### Sessions that refresh themselves
+
+Frigate only refreshes a token that comes in its session cookie. With
+`TokenTransport::Cookie` the client sends the token that way, and a call made
+within `auth.refresh_time` (30 minutes by default) of expiry gets a new token
+back. The client switches to it, so `client.token()` always has the latest one
+to save:
+
+```rust,ignore
+use frigate_client::{Client, TokenTransport};
+
+let frigate = Client::builder("https://frigate.example.com:8971")
+    .token(saved)
+    .token_transport(TokenTransport::Cookie)
+    .build()?;
+frigate.stats().await?;
+let saved = frigate.token();
+```
+
+Add `.login(user, password)` too if the client may sit idle past the session
+length. After a password change Frigate won't refresh a cookie token issued
+before it, so that token gets a 401 once it's inside the refresh window.
+Refreshes only happen on the authenticated port (8971, or a proxy in front of
+it), never on 5000.
+
+### Proxies
+
+If the Frigate config sets `proxy.auth_secret`, pass it with `.proxy_auth(...)`.
+Every authenticated request on 8971 needs it, even one with a valid token. A
+service that reaches Frigate directly with Frigate's own auth turned off can
+send the user and role headers from `proxy.header_map` too. Frigate trusts
+those as sent, so keep the secret set.
+
+```rust,ignore
+use frigate_client::{Client, ProxyAuth};
+
+let frigate = Client::builder("https://nvr.internal:8971")
+    .proxy_auth(
+        ProxyAuth::new()
+            .secret(std::env::var("FRIGATE_PROXY_SECRET")?)
+            .user("Remote-User", "nvr-bot")
+            .role("Remote-Groups", "viewer"),
+    )
+    .login(user, password)
+    .build()?;
+```
+
+Anything else a proxy in front of Frigate wants, like an access service token,
+goes in `.header(name, value)`. Both go on every request, the login included.
+`build()` refuses a header given twice and names the client sets itself
+(`Host`, `Content-Type`, `Content-Length`, `User-Agent`, the connection
+headers, and `Authorization` when the client sends a bearer token or basic
+auth). Errors name the header but never repeat its value.
+If you pass your own reqwest client, give it `redirect::Policy::none()` or a
+same-host policy: reqwest's default follows redirects anywhere and only drops
+`Authorization` and `Cookie` on the way.
+
+A proxy that wants basic auth needs `Authorization` for itself, so send the
+Frigate token as a cookie:
+
+```rust,ignore
+let frigate = Client::builder("https://nvr.example.com")
+    .basic_auth("proxyuser", Some(proxy_password))
+    .login(user, password)
+    .token_transport(TokenTransport::Cookie)
+    .build()?;
+```
+
+In cookie mode a `Cookie` from `.header(...)`, such as a proxy's session
+cookie, goes ahead of Frigate's. It can't carry Frigate's cookie itself, and an
+`Authorization: Bearer` there is refused, since Frigate would read it before
+the cookie. If you pass your own reqwest client with a cookie store, reqwest
+only adds its stored cookies to requests where the client sets no `Cookie`.
+
+Players and image loaders fetch URLs from `clip_url`, `snapshot_url` and the
+like themselves. `client.request_headers()` gives them the same headers, token
+included. It's a copy, and a refresh the player gets back doesn't reach the
+client, so take fresh headers after `client.token()` changes.
 
 ### Errors
 

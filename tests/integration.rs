@@ -7,7 +7,10 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use frigate_client::{Client, CreateEvent, EventsQuery, ReviewsQuery, SnapshotOptions, Timestamp};
+use frigate_client::{
+    Client, CreateEvent, EventsQuery, ProxyAuth, ReviewsQuery, SnapshotOptions, Timestamp,
+    TokenTransport,
+};
 
 fn env_url(name: &str) -> Option<String> {
     match std::env::var(name) {
@@ -201,6 +204,22 @@ async fn recordings() {
     );
 }
 
+/// The proxy secret Frigate is started with, if any.
+fn proxy() -> ProxyAuth {
+    match std::env::var("FRIGATE_PROXY_SECRET") {
+        Ok(s) if !s.is_empty() => ProxyAuth::new().secret(s),
+        _ => ProxyAuth::new(),
+    }
+}
+
+// 8971 serves a self-signed certificate.
+fn insecure_http() -> frigate_client::reqwest::Client {
+    frigate_client::reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn auth_port() {
     let Some(url) = env_url("FRIGATE_AUTH_URL") else {
@@ -208,19 +227,18 @@ async fn auth_port() {
     };
     let user = std::env::var("FRIGATE_USER").unwrap();
     let password = std::env::var("FRIGATE_PASSWORD").unwrap();
-    // 8971 serves a self-signed certificate.
-    let http = || {
-        frigate_client::reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap()
-    };
+    let http = insecure_http;
 
-    let anon = Client::builder(&url).http_client(http()).build().unwrap();
+    let anon = Client::builder(&url)
+        .http_client(http())
+        .proxy_auth(proxy())
+        .build()
+        .unwrap();
     assert!(anon.stats().await.unwrap_err().is_unauthorized());
 
     let c = Client::builder(&url)
         .http_client(http())
+        .proxy_auth(proxy())
         .login(&user, &password)
         .build()
         .unwrap();
@@ -231,6 +249,7 @@ async fn auth_port() {
 
     let again = Client::builder(&url)
         .http_client(http())
+        .proxy_auth(proxy())
         .token(token)
         .build()
         .unwrap();
@@ -239,4 +258,73 @@ async fn auth_port() {
     let wrong = anon.login(&user, "wrong-password-123").await.unwrap_err();
     assert!(wrong.is_unauthorized(), "{wrong}");
     eprintln!("auth port ok");
+}
+
+#[tokio::test]
+async fn proxy_secret_and_cookie_refresh() {
+    let Some(url) = env_url("FRIGATE_AUTH_URL") else {
+        return;
+    };
+    let Some(secret) = env_url("FRIGATE_PROXY_SECRET") else {
+        return;
+    };
+    let user = std::env::var("FRIGATE_USER").unwrap();
+    let password = std::env::var("FRIGATE_PASSWORD").unwrap();
+    let builder = || Client::builder(&url).http_client(insecure_http());
+
+    // Login itself doesn't check the proxy secret.
+    let token = builder()
+        .build()
+        .unwrap()
+        .login(&user, &password)
+        .await
+        .unwrap();
+
+    // Without the secret, or with a wrong one, a valid token is turned away.
+    let no_secret = builder().token(&token).build().unwrap();
+    assert!(
+        no_secret
+            .camera_names()
+            .await
+            .unwrap_err()
+            .is_unauthorized()
+    );
+    let wrong = builder()
+        .token(&token)
+        .proxy_auth(ProxyAuth::new().secret("not-the-secret"))
+        .build()
+        .unwrap();
+    assert!(wrong.camera_names().await.unwrap_err().is_unauthorized());
+
+    // The same token as a cookie: Frigate refreshes it and the client keeps the new one.
+    let c = builder()
+        .token(&token)
+        .proxy_auth(ProxyAuth::new().secret(&secret))
+        .token_transport(TokenTransport::Cookie)
+        .build()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await; // the refreshed JWT only differs once the second ticks over
+    assert_eq!(c.camera_names().await.unwrap(), ["test_cam"]);
+    let fresh = c.token().unwrap();
+    assert_ne!(fresh, token, "no refreshed token came back");
+    let bearer = builder()
+        .token(&fresh)
+        .proxy_auth(ProxyAuth::new().secret(&secret))
+        .build()
+        .unwrap();
+    assert_eq!(bearer.camera_names().await.unwrap(), ["test_cam"]);
+    assert_eq!(c.request_headers()["x-proxy-secret"], secret.as_str());
+
+    // A cookie client that logs in on demand, with Authorization left to a proxy.
+    let d = builder()
+        .login(&user, &password)
+        .basic_auth("proxy", Some("unused"))
+        .proxy_auth(ProxyAuth::new().secret(&secret))
+        .token_transport(TokenTransport::Cookie)
+        .build()
+        .unwrap();
+    assert!(d.token().is_none());
+    assert_eq!(d.camera_names().await.unwrap(), ["test_cam"]);
+    assert!(d.token().is_some(), "logged in on the first 401");
+    eprintln!("proxy secret and cookie refresh ok");
 }

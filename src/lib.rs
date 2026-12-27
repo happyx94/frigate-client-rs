@@ -35,6 +35,15 @@
 //! [`ClientBuilder::token`] with a token you stored. [`ClientBuilder::basic_auth`] is for a reverse
 //! proxy that asks for it.
 //!
+//! Frigate only refreshes a token that comes in its session cookie. With
+//! [`TokenTransport::Cookie`] the client sends it that way and keeps the fresh one Frigate sends
+//! back, so a stored token keeps working while it's used. That also leaves `Authorization` free
+//! for a proxy's basic auth.
+//!
+//! When the Frigate config sets `proxy.auth_secret`, pass it with [`ClientBuilder::proxy_auth`].
+//! Anything else a proxy in front of Frigate wants goes in [`ClientBuilder::header`].
+//! [`Client::request_headers`] gives players and image loaders the same headers the client sends.
+//!
 //! ## TLS
 //!
 //! rustls is on by default. Use `default-features = false, features = ["native-tls"]` for the
@@ -51,7 +60,7 @@ mod reviews;
 mod system;
 mod types;
 
-pub use client::{Client, ClientBuilder, DEFAULT_COOKIE_NAME};
+pub use client::{Client, ClientBuilder, DEFAULT_COOKIE_NAME, ProxyAuth, TokenTransport};
 pub use error::{Error, Result};
 pub use events::{CreateEvent, Event, EventData, EventsQuery};
 pub use media::{SnapshotOptions, ThumbnailFormat};

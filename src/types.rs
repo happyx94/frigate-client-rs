@@ -182,28 +182,88 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// How Frigate ranks a review item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// How Frigate rates a review item.
+///
+/// Two values are equal when their wire values are, so `Severity::Other("alert".into())` equals
+/// [`Severity::Alert`]. Build values from strings with `From` to get the known variants. When a
+/// later version of the crate learns a new value, it moves out of `Other` into its own variant, so
+/// compare with [`as_str`](Self::as_str) if you match on a value the crate doesn't know yet.
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Severity {
     /// Shown under Alerts.
     Alert,
     /// Shown under Detections.
     Detection,
-    /// A value this version of the crate does not know. Never sent in a query.
-    #[serde(other)]
-    Unknown,
+    /// A value this version of the crate does not know, kept as Frigate sent it.
+    Other(String),
 }
 
 impl Severity {
     /// The value Frigate uses on the wire.
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Severity::Alert => "alert",
             Severity::Detection => "detection",
-            Severity::Unknown => "unknown",
+            Severity::Other(s) => s,
         }
+    }
+
+    /// Whether this is a value the crate knows, `alert` or `detection`.
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Severity::Other(_))
+    }
+}
+
+impl PartialEq for Severity {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Severity {}
+
+impl std::hash::Hash for Severity {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.as_str().hash(h);
+    }
+}
+
+impl From<&str> for Severity {
+    fn from(s: &str) -> Self {
+        match s {
+            "alert" => Severity::Alert,
+            "detection" => Severity::Detection,
+            other => Severity::Other(other.to_owned()),
+        }
+    }
+}
+
+impl From<String> for Severity {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "alert" => Severity::Alert,
+            "detection" => Severity::Detection,
+            _ => Severity::Other(s),
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Severity {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(d).map(Severity::from)
     }
 }
 
@@ -311,7 +371,12 @@ mod tests {
         let s: Severity = serde_json::from_str("\"alert\"").unwrap();
         assert_eq!(s, Severity::Alert);
         let s: Severity = serde_json::from_str("\"something_new\"").unwrap();
-        assert_eq!(s, Severity::Unknown);
+        assert_eq!(s, Severity::Other("something_new".into()));
+        assert!(!s.is_known());
+        assert_eq!(serde_json::to_string(&s).unwrap(), "\"something_new\"");
         assert_eq!(Severity::Detection.as_str(), "detection");
+        assert_eq!(Severity::from("alert"), Severity::Alert);
+        assert_eq!(Severity::Alert.to_string(), "alert");
+        assert_eq!(Severity::Other("alert".into()), Severity::Alert);
     }
 }

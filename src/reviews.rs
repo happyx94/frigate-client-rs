@@ -123,7 +123,7 @@ impl ReviewsQuery {
         self.zones = v.into_iter().map(Into::into).collect();
         self
     }
-    /// Alerts or detections only.
+    /// Alerts or detections only. A value the crate does not know is sent as it is.
     pub fn severity(mut self, s: Severity) -> Self {
         self.severity = Some(s);
         self
@@ -154,7 +154,7 @@ impl ReviewsQuery {
         push_list(&mut q, "cameras", &self.cameras);
         push_list(&mut q, "labels", &self.labels);
         push_list(&mut q, "zones", &self.zones);
-        if let Some(s) = self.severity.filter(|s| *s != Severity::Unknown) {
+        if let Some(s) = self.severity.as_ref().filter(|s| !s.as_str().is_empty()) {
             q.push(("severity", s.as_str().to_owned()));
         }
         push_bool(&mut q, "reviewed", self.reviewed);
@@ -253,7 +253,11 @@ mod tests {
                 "limit=5"
             ]
         );
-        let q = ReviewsQuery::new().severity(Severity::Unknown).to_query();
+        let q = ReviewsQuery::new()
+            .severity(Severity::from("new_kind"))
+            .to_query();
+        assert_eq!(q, [("severity", "new_kind".to_owned())]);
+        let q = ReviewsQuery::new().severity(Severity::from("")).to_query();
         assert!(q.is_empty());
     }
 }

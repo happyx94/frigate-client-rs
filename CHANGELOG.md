@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.2.0
+
+### Breaking
+
+- `Severity` keeps values the crate doesn't know as `Severity::Other(String)`
+  instead of `Severity::Unknown`. It is no longer `Copy`. `as_str` now returns
+  `&str` tied to the value, and a query with `Other` sends it as it is.
+- `Severity::Unknown` is gone. Serializing an unknown value gives back the
+  string Frigate sent instead of `"unknown"`. Equality and hashing go by the
+  wire value.
+- `build()` refuses a cookie name that isn't a valid cookie name (it only
+  refused an empty one before).
+- In bearer mode `Client::login` now refuses to run when basic auth or an
+  `Authorization` header already uses that header, since the token would have
+  nowhere to go. Use `TokenTransport::Cookie` there.
+
+### Added
+
+- `ClientBuilder::proxy_auth` with `ProxyAuth`: Frigate's `X-Proxy-Secret`
+  plus optional user and role headers, on every request including the login.
+- `ClientBuilder::header` for extra headers on every request, checked by
+  `build()`. It refuses repeats, names the client sets itself, and values with
+  line breaks, control characters or non-ASCII. Values are trimmed of spaces
+  and tabs. Errors never repeat the value.
+- `TokenTransport::Cookie` sends the token as Frigate's session cookie and
+  keeps the refreshed token Frigate sends back, so a saved token keeps working
+  while it's used. It also leaves `Authorization` free, so basic auth can go
+  with `token` or `login`. In this mode a login only reads the named cookie,
+  with no fallback to the only JWT-looking cookie.
+- `Client::request_headers` for players and image loaders.
+- `Severity::is_known`, `Display` and `From<&str>`/`From<String>`.
+- Basic auth and extra headers now go on the login request too.
+
+### Changed
+
+- CI runs the real Frigate with `proxy.auth_secret` set and checks the cookie
+  refresh.
+
 ## 0.1.0
 
 First release.

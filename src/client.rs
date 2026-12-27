@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use reqwest::header::{self, HeaderValue};
+use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -54,6 +55,70 @@ pub(crate) fn pairs<'a>(q: &'a [(&'static str, String)]) -> Vec<(&'static str, &
 /// Query parameters as name and value pairs.
 pub type Query = Vec<(&'static str, String)>;
 
+/// How the client sends its Frigate token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TokenTransport {
+    /// `Authorization: Bearer <token>`. Frigate never refreshes a token sent this way, so it stops
+    /// working when it expires (24 hours by default) and [`ClientBuilder::login`] logs in again.
+    #[default]
+    Bearer,
+    /// Frigate's session cookie (`frigate_token`, or [`ClientBuilder::cookie_name`]). Frigate sends
+    /// a fresh token back on calls made within `auth.refresh_time` of expiry, and the client keeps
+    /// it, so [`Client::token`] always has the latest one to save. This also leaves `Authorization`
+    /// free for a proxy in front of Frigate.
+    Cookie,
+}
+
+/// Frigate's proxy auth headers, the `proxy:` section of its config.
+///
+/// When the config sets `proxy.auth_secret`, every authenticated request on port 8971 needs it,
+/// even one with a valid token. The user and role headers are for a service that reaches Frigate
+/// with Frigate's own auth turned off. Frigate trusts them as sent, so keep the secret set too.
+#[derive(Clone, Default)]
+#[must_use]
+pub struct ProxyAuth {
+    secret: Option<String>,
+    user: Option<(String, String)>,
+    role: Option<(String, String)>,
+}
+
+impl ProxyAuth {
+    /// No headers yet.
+    pub fn new() -> Self {
+        ProxyAuth::default()
+    }
+
+    /// Sent as `X-Proxy-Secret`. Has to match `proxy.auth_secret`.
+    pub fn secret(mut self, secret: impl Into<String>) -> Self {
+        self.secret = Some(secret.into());
+        self
+    }
+
+    /// The user header, named as in `proxy.header_map.user`, such as `Remote-User`.
+    pub fn user(mut self, header: impl Into<String>, value: impl Into<String>) -> Self {
+        self.user = Some((header.into(), value.into()));
+        self
+    }
+
+    /// The role header, named as in `proxy.header_map.role`. Several roles go in one value, split
+    /// by `proxy.separator`.
+    pub fn role(mut self, header: impl Into<String>, value: impl Into<String>) -> Self {
+        self.role = Some((header.into(), value.into()));
+        self
+    }
+}
+
+impl fmt::Debug for ProxyAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyAuth")
+            .field("has_secret", &self.secret.is_some())
+            .field("user_header", &self.user.as_ref().map(|(n, _)| n))
+            .field("role_header", &self.role.as_ref().map(|(n, _)| n))
+            .finish()
+    }
+}
+
 /// A client for one Frigate instance.
 ///
 /// Cheap to clone; clones share the connection pool and the login token. Safe to use from many
@@ -70,6 +135,9 @@ struct Inner {
     cookie_name: String,
     login: Option<(String, String)>,
     basic: Option<(String, Option<String>)>,
+    basic_header: Option<HeaderValue>,
+    extra: HeaderMap,
+    cookie_mode: bool,
     token: RwLock<Option<String>>,
     login_lock: tokio::sync::Mutex<()>,
     /// Bumped after every shared re-login, with its error if it failed.
@@ -83,6 +151,8 @@ impl fmt::Debug for Client {
             .field("base_url", &self.inner.base.as_str())
             .field("login", &self.inner.login.as_ref().map(|(u, _)| u))
             .field("basic_auth", &self.inner.basic.as_ref().map(|(u, _)| u))
+            .field("headers", &self.inner.extra.keys().collect::<Vec<_>>())
+            .field("cookie_mode", &self.inner.cookie_mode)
             .field("has_token", &self.token().is_some())
             .finish_non_exhaustive()
     }
@@ -99,6 +169,9 @@ pub struct ClientBuilder {
     cookie_name: String,
     user_agent: String,
     timeout: Option<Duration>,
+    proxy: Option<ProxyAuth>,
+    headers: Vec<(String, String)>,
+    transport: TokenTransport,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -107,6 +180,12 @@ impl fmt::Debug for ClientBuilder {
             .field("base", &self.base)
             .field("login", &self.login.as_ref().map(|(u, _)| u))
             .field("basic_auth", &self.basic.as_ref().map(|(u, _)| u))
+            .field("proxy", &self.proxy)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
+            .field("transport", &self.transport)
             .field("has_token", &self.token.is_some())
             .finish_non_exhaustive()
     }
@@ -117,6 +196,11 @@ impl ClientBuilder {
     /// is ignored then, and redirects follow your client's policy. The default client only follows
     /// redirects to the same scheme, host and port, so credentials stay with Frigate.
     ///
+    /// reqwest's own redirect policy drops `Authorization` and `Cookie` when it follows a redirect to
+    /// another host, but not the [`proxy_auth`](Self::proxy_auth) or [`header`](Self::header)
+    /// headers. If you use those, build your client with `redirect::Policy::none()` or a policy
+    /// that stays on the same host.
+    ///
     /// Frigate's authenticated port (8971) serves a self-signed certificate by default. Either put a
     /// real certificate in front of it, or build a client with
     /// `danger_accept_invalid_certs(true)` if you accept the risk.
@@ -125,8 +209,9 @@ impl ClientBuilder {
         self
     }
 
-    /// Sends `Authorization: Bearer <token>` on every request. Use a JWT you got from
-    /// [`Client::login`] earlier, or one your proxy hands out.
+    /// Sends this token on every request, as `Authorization: Bearer <token>` or, with
+    /// [`TokenTransport::Cookie`], as Frigate's cookie. Use a JWT you got from [`Client::login`]
+    /// earlier, or one your proxy hands out.
     pub fn token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
@@ -142,9 +227,10 @@ impl ClientBuilder {
         self
     }
 
-    /// Sends HTTP basic auth on every request, for Frigate behind a reverse proxy that asks for it.
-    /// Cannot be combined with [`token`](Self::token) or [`login`](Self::login), which use the same
-    /// header.
+    /// Sends HTTP basic auth on every request, the login included, for Frigate behind a reverse
+    /// proxy that asks for it. To combine it with [`token`](Self::token) or [`login`](Self::login),
+    /// send the token as a cookie with [`TokenTransport::Cookie`], since both can't use
+    /// `Authorization`.
     pub fn basic_auth(
         mut self,
         user: impl Into<String>,
@@ -154,7 +240,8 @@ impl ClientBuilder {
         self
     }
 
-    /// The JWT cookie to read after login, if `auth.cookie_name` is changed in the Frigate config.
+    /// The JWT cookie to read after login, and to send in cookie mode, if `auth.cookie_name` is
+    /// changed in the Frigate config.
     pub fn cookie_name(mut self, name: impl Into<String>) -> Self {
         self.cookie_name = name.into();
         self
@@ -173,22 +260,69 @@ impl ClientBuilder {
         self
     }
 
+    /// How to send the token. [`TokenTransport::Bearer`] by default.
+    pub fn token_transport(mut self, transport: TokenTransport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Frigate's proxy auth headers, sent on every request, the login included. See [`ProxyAuth`].
+    pub fn proxy_auth(mut self, proxy: ProxyAuth) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
+    /// An extra header on every request, the login included, such as a service token for a proxy
+    /// in front of Frigate. Call it once per header.
+    ///
+    /// [`build`](Self::build) checks them all. It refuses a name given twice (in any case), and
+    /// names the client or HTTP sets itself: `Host`, `Content-Type`, `Content-Length`,
+    /// `User-Agent` (use [`user_agent`](Self::user_agent)), the connection headers, and
+    /// `Authorization` when the client sends a bearer token or basic auth. In cookie mode a
+    /// `Cookie` here, such as a proxy's session cookie, goes ahead of Frigate's. It can't carry
+    /// Frigate's cookie itself, and an `Authorization: Bearer` is refused, since Frigate would read
+    /// it before the cookie.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
     /// Builds the client.
     pub fn build(self) -> Result<Client> {
         let base = parse_base(&self.base)?;
-        if self.basic.is_some() && (self.token.is_some() || self.login.is_some()) {
+        let cookie_mode = self.transport == TokenTransport::Cookie;
+        if self.basic.is_some() && !cookie_mode && (self.token.is_some() || self.login.is_some()) {
             return Err(Error::Config(
-                "basic auth cannot be combined with a token or login".into(),
+                "basic auth and a bearer token both need Authorization; use TokenTransport::Cookie"
+                    .into(),
             ));
         }
         if self.cookie_name.is_empty() {
             return Err(Error::Config("cookie name is empty".into()));
         }
+        if !is_cookie_name(&self.cookie_name) {
+            return Err(Error::Config(
+                "cookie name is not a valid cookie name".into(),
+            ));
+        }
         HeaderValue::from_str(&self.user_agent)
             .map_err(|_| Error::Config("user agent is not a valid header value".into()))?;
         if let Some(t) = &self.token {
-            check_token(t)?;
+            check_token(t, cookie_mode)?;
         }
+        let bearer = !cookie_mode && (self.token.is_some() || self.login.is_some());
+        let extra = build_headers(
+            self.proxy.as_ref(),
+            &self.headers,
+            bearer || self.basic.is_some(),
+            cookie_mode,
+            &self.cookie_name,
+        )?;
+        let basic_header = self
+            .basic
+            .as_ref()
+            .map(|(u, p)| basic_value(u, p.as_deref()))
+            .transpose()?;
         let http = match self.http {
             Some(h) => h,
             None => {
@@ -209,6 +343,9 @@ impl ClientBuilder {
                 cookie_name: self.cookie_name,
                 login: self.login,
                 basic: self.basic,
+                basic_header,
+                extra,
+                cookie_mode,
                 token: RwLock::new(self.token),
                 login_lock: tokio::sync::Mutex::new(()),
                 login_gen: AtomicU64::new(0),
@@ -218,13 +355,148 @@ impl ClientBuilder {
     }
 }
 
-fn check_token(t: &str) -> Result<()> {
+fn check_token(t: &str, cookie_mode: bool) -> Result<()> {
     if t.is_empty() || HeaderValue::from_str(&format!("Bearer {t}")).is_err() {
         return Err(Error::Config(
             "token is empty or not a valid header value".into(),
         ));
     }
+    if cookie_mode && !is_cookie_value(t) {
+        return Err(Error::Config(
+            "token has characters a Cookie header can't carry".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Headers the client or HTTP itself controls.
+const RESERVED: &[&str] = &[
+    "host",
+    "expect",
+    "proxy-authorization",
+    "content-type",
+    "content-length",
+    "user-agent",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// Proxy headers first, then the extra ones, checked and trimmed. Errors name the header but never
+/// repeat its value, which may be a secret.
+fn build_headers(
+    proxy: Option<&ProxyAuth>,
+    extra: &[(String, String)],
+    own_auth: bool,
+    cookie_mode: bool,
+    cookie_name: &str,
+) -> Result<HeaderMap> {
+    let mut pairs: Vec<(&str, &str, bool)> = Vec::new();
+    if let Some(p) = proxy {
+        if let Some(s) = &p.secret {
+            pairs.push(("X-Proxy-Secret", s, true));
+        }
+        for (n, v) in [&p.user, &p.role].into_iter().flatten() {
+            pairs.push((n, v, true));
+        }
+    }
+    pairs.extend(extra.iter().map(|(n, v)| (n.as_str(), v.as_str(), false)));
+    let mut out = HeaderMap::new();
+    for (name, raw, from_proxy) in pairs {
+        let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            Error::Config(format!("{} is not a valid header name", short_name(name)))
+        })?;
+        let value = raw.trim_matches([' ', '\t']);
+        if from_proxy && value.is_empty() {
+            return Err(Error::Config(format!("proxy header {name} is empty")));
+        }
+        let mut hv = HeaderValue::from_str(value).map_err(|_| {
+            Error::Config(format!(
+                "header {name} has a line break, a control character or a non-ASCII character"
+            ))
+        })?;
+        hv.set_sensitive(true);
+        if RESERVED.contains(&key.as_str()) || (key == header::AUTHORIZATION && own_auth) {
+            return Err(Error::Config(format!(
+                "header {name} is set by the client and can't be replaced"
+            )));
+        }
+        if cookie_mode && key == header::AUTHORIZATION && is_bearer(value) {
+            return Err(Error::Config(format!(
+                "header {name} carries a bearer token, which Frigate would use instead of the cookie"
+            )));
+        }
+        if cookie_mode && key == header::COOKIE && cookie_names(value).any(|n| n == cookie_name) {
+            return Err(Error::Config(format!(
+                "header {name} already has {cookie_name}, which the client sends itself"
+            )));
+        }
+        if out.contains_key(&key) {
+            return Err(Error::Config(format!("header {name} is given twice")));
+        }
+        out.insert(key, hv);
+    }
+    Ok(out)
+}
+
+fn is_bearer(v: &str) -> bool {
+    v.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bearer"))
+        && v.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
+}
+
+/// A header name for an error message, cut short in case a whole header line was passed as the
+/// name.
+fn short_name(name: &str) -> String {
+    let mut n: String = name.chars().take(40).collect();
+    if n.len() < name.len() {
+        n.push_str("...");
+    }
+    format!("{n:?}")
+}
+
+fn cookie_names(header: &str) -> impl Iterator<Item = &str> {
+    header
+        .split(';')
+        .map(|p| p.split('=').next().unwrap_or_default().trim())
+        .filter(|n| !n.is_empty())
+}
+
+fn basic_value(user: &str, pass: Option<&str>) -> Result<HeaderValue> {
+    let raw = format!("{user}:{}", pass.unwrap_or_default());
+    let enc = base64::engine::general_purpose::STANDARD.encode(raw);
+    let mut v = HeaderValue::from_str(&format!("Basic {enc}"))
+        .map_err(|_| Error::Config("basic auth is not a valid header value".into()))?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+/// RFC 6265 token (cookie name) rules.
+fn is_cookie_name(s: &str) -> bool {
+    !s.is_empty() && HeaderName::from_bytes(s.as_bytes()).is_ok()
+}
+
+/// RFC 6265 cookie-octet rules for a cookie value.
+fn is_cookie_value(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+}
+
+/// A JWT is three base64url parts.
+fn looks_like_jwt(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 3
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && !parts[2].is_empty()
+        && parts.iter().all(|p| {
+            p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 fn parse_base(raw: &str) -> Result<Url> {
@@ -271,6 +543,9 @@ impl Client {
             cookie_name: DEFAULT_COOKIE_NAME.to_owned(),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             timeout: None,
+            proxy: None,
+            headers: Vec::new(),
+            transport: TokenTransport::Bearer,
         }
     }
 
@@ -290,6 +565,61 @@ impl Client {
 
     fn set_token(&self, token: Option<String>) {
         *self.inner.token.write().unwrap_or_else(|e| e.into_inner()) = token;
+    }
+
+    /// The headers an authenticated request carries right now: proxy and extra headers, basic auth,
+    /// and the token as `Authorization` or, in cookie mode, `Cookie`. For players and image loaders
+    /// that fetch URLs from [`clip_url`](Self::clip_url), [`snapshot_url`](Self::snapshot_url) and the like
+    /// themselves. The token in them is a copy, and a refresh the player gets back doesn't reach the
+    /// client, so take fresh headers after [`token`](Self::token) changes. Values are marked
+    /// sensitive, so they don't show in `Debug` output.
+    pub fn request_headers(&self) -> HeaderMap {
+        self.headers_for(self.token().as_deref())
+    }
+
+    fn headers_for(&self, token: Option<&str>) -> HeaderMap {
+        let mut h = self.inner.extra.clone();
+        if let Some(b) = &self.inner.basic_header {
+            h.insert(header::AUTHORIZATION, b.clone());
+        }
+        let Some(t) = token else { return h };
+        let (key, raw) = if self.inner.cookie_mode {
+            let own = format!("{}={t}", self.inner.cookie_name);
+            let v = match h.get(header::COOKIE).and_then(|c| c.to_str().ok()) {
+                Some(c) => format!("{}; {own}", c.trim_end_matches([';', ' ', '\t'])),
+                None => own,
+            };
+            (header::COOKIE, v)
+        } else if self.inner.basic_header.is_none() {
+            (header::AUTHORIZATION, format!("Bearer {t}"))
+        } else {
+            return h;
+        };
+        if let Ok(mut v) = HeaderValue::from_str(&raw) {
+            v.set_sensitive(true);
+            h.insert(key, v);
+        }
+        h
+    }
+
+    /// In cookie mode Frigate answers a call near the token's expiry with a new one. Take it only
+    /// from the named cookie, and only while the token sent is still the current one, so an older
+    /// refresh never replaces a newer login.
+    fn adopt_refreshed(&self, from: &Url, headers: &HeaderMap, sent: Option<&str>) {
+        let Some(sent) = sent else { return };
+        if !self.inner.cookie_mode || !same_origin(from, &self.inner.base) {
+            return;
+        }
+        let Some(fresh) = named_cookie(headers, &self.inner.cookie_name) else {
+            return;
+        };
+        if fresh == sent || !is_cookie_value(&fresh) || !looks_like_jwt(&fresh) {
+            return;
+        }
+        let mut cur = self.inner.token.write().unwrap_or_else(|e| e.into_inner());
+        if cur.as_deref() == Some(sent) {
+            *cur = Some(fresh);
+        }
     }
 
     /// The absolute URL for an API path such as `/events/<id>/snapshot.jpg`, handy for links in
@@ -314,11 +644,27 @@ impl Client {
     /// Logs in and keeps the JWT Frigate returns for later requests. Returns the token so you can
     /// store it and pass it to [`ClientBuilder::token`] next time.
     pub async fn login(&self, user: &str, password: &str) -> Result<String> {
+        if !self.inner.cookie_mode
+            && self.inner.basic_header.is_none()
+            && self.inner.extra.contains_key(header::AUTHORIZATION)
+        {
+            return Err(Error::Config(
+                "an Authorization header is set, so a bearer token has nowhere to go; use TokenTransport::Cookie"
+                    .into(),
+            ));
+        }
+        if !self.inner.cookie_mode && self.inner.basic_header.is_some() {
+            return Err(Error::Config(
+                "basic auth uses Authorization, so a bearer token has nowhere to go; use TokenTransport::Cookie"
+                    .into(),
+            ));
+        }
         let body = serde_json::json!({ "user": user, "password": password });
         let resp = self
             .inner
             .http
             .post(self.url("/login", &[]))
+            .headers(self.headers_for(None))
             .header(header::USER_AGENT, &self.inner.user_agent)
             .json(&body)
             .send()
@@ -326,9 +672,13 @@ impl Client {
         if !resp.status().is_success() {
             return Err(api_error(resp).await);
         }
-        let token =
-            token_from_cookies(resp.headers(), &self.inner.cookie_name).ok_or(Error::NoToken)?;
-        check_token(&token).map_err(|_| Error::NoToken)?;
+        let token = if self.inner.cookie_mode {
+            named_cookie(resp.headers(), &self.inner.cookie_name)
+        } else {
+            token_from_cookies(resp.headers(), &self.inner.cookie_name)
+        }
+        .ok_or(Error::NoToken)?;
+        check_token(&token, self.inner.cookie_mode).map_err(|_| Error::NoToken)?;
         self.set_token(Some(token.clone()));
         Ok(token)
     }
@@ -376,18 +726,15 @@ impl Client {
                 .inner
                 .http
                 .request(method.clone(), &url)
+                .headers(self.headers_for(sent.as_deref()))
                 .header(header::USER_AGENT, &self.inner.user_agent);
-            if let Some((user, pass)) = &self.inner.basic {
-                req = req.basic_auth(user, pass.as_ref());
-            } else if let Some(t) = &sent {
-                req = req.bearer_auth(t);
-            }
             if let Some(b) = &body {
                 req = req
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(b.clone());
             }
             let resp = req.send().await?;
+            self.adopt_refreshed(resp.url(), resp.headers(), sent.as_deref());
             if resp.status().is_success() {
                 return Ok(resp);
             }
@@ -511,6 +858,12 @@ impl Client {
     }
 }
 
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 /// Follows up to 5 redirects, only within the same scheme, host and port, so the token, basic auth
 /// and login body never go anywhere else.
 fn same_origin_redirects() -> reqwest::redirect::Policy {
@@ -542,9 +895,22 @@ async fn api_error(mut resp: reqwest::Response) -> Error {
     Error::from_body(status, buf.freeze())
 }
 
+/// The value of the named cookie in Set-Cookie headers, if it is set and not empty.
+fn named_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next()?.split_once('='))
+        .filter(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim().trim_matches('"'))
+        .find(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 /// Finds the JWT in Set-Cookie headers: the named cookie, or else the only cookie that looks like a
 /// JWT.
-fn token_from_cookies(headers: &header::HeaderMap, name: &str) -> Option<String> {
+fn token_from_cookies(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut jwts = Vec::new();
     for v in headers.get_all(header::SET_COOKIE) {
         let Ok(v) = v.to_str() else { continue };
