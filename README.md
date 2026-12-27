@@ -187,6 +187,9 @@ build one for a test, start from `Default::default()` and set the fields. Times
 are `Timestamp` (Unix seconds as `f64`, like Frigate) and convert to and from
 `SystemTime`.
 
+Review marks are per user. Frigate queues its database writes, so a mark can
+take a few seconds to show up in `reviews`.
+
 ## License
 
 Apache-2.0

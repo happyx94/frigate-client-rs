@@ -214,7 +214,8 @@ impl Client {
             .await
     }
 
-    /// Marks review items as reviewed for the logged-in user.
+    /// Marks review items as reviewed for the current user. Marks are per user. Frigate queues its
+    /// database writes, so a mark can take a few seconds to show up in [`Client::reviews`].
     pub async fn mark_reviewed<I: IntoIterator<Item = S>, S: AsRef<str>>(
         &self,
         ids: I,
@@ -222,7 +223,7 @@ impl Client {
         self.set_reviewed(ids, true).await
     }
 
-    /// Clears the reviewed mark for the logged-in user.
+    /// Clears the reviewed mark for the current user.
     pub async fn mark_unreviewed<I: IntoIterator<Item = S>, S: AsRef<str>>(
         &self,
         ids: I,

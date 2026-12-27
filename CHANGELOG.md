@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Docs: review marks are per user, and can take a few seconds to show up in
+  `reviews` since Frigate queues its database writes.
+
 ## 0.2.1
 
 ### Added
