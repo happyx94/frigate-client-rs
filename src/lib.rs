@@ -60,7 +60,10 @@ mod reviews;
 mod system;
 mod types;
 
-pub use client::{Client, ClientBuilder, DEFAULT_COOKIE_NAME, ProxyAuth, TokenTransport};
+pub use client::{
+    Client, ClientBuilder, DEFAULT_COOKIE_NAME, DEFAULT_MAX_RESPONSE_SIZE, ProxyAuth,
+    TokenTransport,
+};
 pub use error::{Error, Result};
 pub use events::{CreateEvent, Event, EventData, EventsQuery};
 pub use media::{SnapshotOptions, ThumbnailFormat};

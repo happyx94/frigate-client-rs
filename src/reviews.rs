@@ -39,6 +39,24 @@ pub struct ReviewSegment {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// An empty detection with no ID, for tests and mocks. The struct is `#[non_exhaustive]`, so this is
+/// the way to build one outside the crate: start from `default()` and set the fields you need.
+impl Default for ReviewSegment {
+    fn default() -> Self {
+        ReviewSegment {
+            id: String::new(),
+            camera: String::new(),
+            start_time: Timestamp::default(),
+            end_time: None,
+            severity: Severity::Detection,
+            thumb_path: String::new(),
+            data: ReviewData::default(),
+            has_been_reviewed: false,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
 impl ReviewSegment {
     /// True while the activity is still going on.
     pub fn in_progress(&self) -> bool {

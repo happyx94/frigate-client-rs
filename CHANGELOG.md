@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- `ClientBuilder::max_response_size` caps how much a call reads into memory:
+  JSON answers, snapshots, thumbnails, the latest frame and the version. The
+  default is 64 MiB (`DEFAULT_MAX_RESPONSE_SIZE`), checked against
+  `Content-Length` first and then while reading. Going over gives the new
+  `Error::TooLarge`. `None` turns the cap off. Clips and `request` stream and
+  are not capped.
+- `Default` for `ReviewSegment` (an empty detection), so tests and mocks can
+  build one. `Event` already had it.
+
+### Changed
+
+- Bodies used to be read with no limit. The 64 MiB default is far above
+  anything Frigate's API sends, but if you read something bigger through
+  `get_json`, set `max_response_size`.
+- The real-Frigate CI now also covers event snapshots, thumbnails (WebP and
+  JPEG), a 404 for a missing snapshot, `review_for_event`, and marking a review
+  item reviewed and unreviewed.
+
 ## 0.2.0
 
 ### Breaking

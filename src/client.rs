@@ -18,6 +18,9 @@ pub const DEFAULT_COOKIE_NAME: &str = "frigate_token";
 
 const DEFAULT_USER_AGENT: &str = concat!("frigate-client-rs/", env!("CARGO_PKG_VERSION"));
 const ERROR_BODY_LIMIT: usize = 64 << 10;
+/// Default cap on bodies the client reads into memory: JSON answers, snapshots, thumbnails, the
+/// latest frame and the version.
+pub const DEFAULT_MAX_RESPONSE_SIZE: usize = 64 << 20;
 
 /// Characters escaped in a path given to [`Client::url`]. `/` and `%` are kept so callers can pass
 /// paths with segments they escaped themselves.
@@ -138,6 +141,7 @@ struct Inner {
     basic_header: Option<HeaderValue>,
     extra: HeaderMap,
     cookie_mode: bool,
+    max_body: Option<usize>,
     token: RwLock<Option<String>>,
     login_lock: tokio::sync::Mutex<()>,
     /// Bumped after every shared re-login, with its error if it failed.
@@ -172,6 +176,7 @@ pub struct ClientBuilder {
     proxy: Option<ProxyAuth>,
     headers: Vec<(String, String)>,
     transport: TokenTransport,
+    max_body: Option<usize>,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -186,6 +191,7 @@ impl fmt::Debug for ClientBuilder {
                 &self.headers.iter().map(|(n, _)| n).collect::<Vec<_>>(),
             )
             .field("transport", &self.transport)
+            .field("max_response_size", &self.max_body)
             .field("has_token", &self.token.is_some())
             .finish_non_exhaustive()
     }
@@ -287,6 +293,16 @@ impl ClientBuilder {
         self
     }
 
+    /// The most a call reads into memory: JSON answers, snapshots, thumbnails and the latest frame.
+    /// A bigger body fails with [`Error::TooLarge`] instead of filling memory, for example when the
+    /// base URL points at the wrong server. 64 MiB by default ([`DEFAULT_MAX_RESPONSE_SIZE`]);
+    /// `None` turns the cap off. Clips and [`Client::request`] stream, so the cap doesn't apply to
+    /// them.
+    pub fn max_response_size(mut self, bytes: Option<usize>) -> Self {
+        self.max_body = bytes;
+        self
+    }
+
     /// Builds the client.
     pub fn build(self) -> Result<Client> {
         let base = parse_base(&self.base)?;
@@ -346,6 +362,7 @@ impl ClientBuilder {
                 basic_header,
                 extra,
                 cookie_mode,
+                max_body: self.max_body,
                 token: RwLock::new(self.token),
                 login_lock: tokio::sync::Mutex::new(()),
                 login_gen: AtomicU64::new(0),
@@ -546,6 +563,7 @@ impl Client {
             proxy: None,
             headers: Vec::new(),
             transport: TokenTransport::Bearer,
+            max_body: Some(DEFAULT_MAX_RESPONSE_SIZE),
         }
     }
 
@@ -685,7 +703,8 @@ impl Client {
 
     /// Sends a request to an API path such as `/events` and returns the response when the status is
     /// 2xx. Use it for endpoints this crate does not wrap, or to stream a large download with
-    /// [`reqwest::Response::bytes_stream`].
+    /// [`reqwest::Response::bytes_stream`]. The body is not read, so
+    /// [`max_response_size`](ClientBuilder::max_response_size) doesn't apply.
     pub async fn request(
         &self,
         method: Method,
@@ -804,6 +823,8 @@ impl Client {
     }
 
     /// Fetches an API path and decodes the JSON body. Use it for endpoints this crate does not wrap.
+    /// Reads at most [`max_response_size`](ClientBuilder::max_response_size) bytes; a bigger body
+    /// gives [`Error::TooLarge`].
     pub async fn get_json<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -823,7 +844,7 @@ impl Client {
             Some(b) => self.request_json(method.clone(), path, query, b).await?,
             None => self.send(method.clone(), path, query, None).await?,
         };
-        let bytes = resp.bytes().await?;
+        let bytes = self.read_body(resp, &method, path).await?;
         serde_json::from_slice(&bytes).map_err(|e| Error::Decode {
             context: format!("{method} {path}"),
             source: e,
@@ -850,11 +871,51 @@ impl Client {
     }
 
     pub(crate) async fn get_bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Bytes> {
-        Ok(self
-            .request(Method::GET, path, query)
-            .await?
-            .bytes()
-            .await?)
+        let resp = self.request(Method::GET, path, query).await?;
+        self.read_body(resp, &Method::GET, path).await
+    }
+
+    /// Reads a 2xx body into memory, up to the configured cap.
+    pub(crate) async fn read_body(
+        &self,
+        mut resp: reqwest::Response,
+        method: &Method,
+        path: &str,
+    ) -> Result<Bytes> {
+        let Some(limit) = self.inner.max_body else {
+            return Ok(resp.bytes().await?);
+        };
+        let too_large = || Error::TooLarge {
+            context: format!("{method} {path}"),
+            limit,
+        };
+        if resp.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(too_large());
+        }
+        let Some(first) = resp.chunk().await? else {
+            return Ok(Bytes::new());
+        };
+        if first.len() > limit {
+            return Err(too_large());
+        }
+        let Some(second) = resp.chunk().await? else {
+            // Most bodies arrive in one chunk; hand it back without copying.
+            return Ok(first);
+        };
+        // Pre-size from Content-Length, but not past 1 MiB so a bogus header can't force a big
+        // allocation.
+        let hint = resp.content_length().map_or(0, |n| n.min(1 << 20) as usize);
+        let mut buf = BytesMut::with_capacity(hint.max(first.len() + second.len()));
+        let mut next = Some(second);
+        buf.extend_from_slice(&first);
+        while let Some(c) = next {
+            if c.len() > limit - buf.len() {
+                return Err(too_large());
+            }
+            buf.extend_from_slice(&c);
+            next = resp.chunk().await?;
+        }
+        Ok(buf.freeze())
     }
 }
 

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use reqwest::Method;
 use serde::{Deserialize, Serialize};
 
 use crate::client::Client;
@@ -142,11 +141,7 @@ pub struct DetectorStats {
 impl Client {
     /// The Frigate version, such as `0.18.4-e078001`.
     pub async fn version(&self) -> Result<String> {
-        let body = self
-            .request(Method::GET, "/version", &[])
-            .await?
-            .bytes()
-            .await?;
+        let body = self.get_bytes("/version", &[]).await?;
         let s = String::from_utf8_lossy(&body).trim().to_owned();
         // Some versions answer with a JSON string.
         Ok(serde_json::from_str::<String>(&s).unwrap_or(s))

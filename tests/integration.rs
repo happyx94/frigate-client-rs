@@ -8,9 +8,19 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use frigate_client::{
-    Client, CreateEvent, EventsQuery, ProxyAuth, ReviewsQuery, SnapshotOptions, Timestamp,
-    TokenTransport,
+    Client, CreateEvent, EventsQuery, ProxyAuth, ReviewsQuery, SnapshotOptions, ThumbnailFormat,
+    Timestamp, TokenTransport,
 };
+
+/// So a stuck request fails the test instead of hanging the job.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn client(url: &str) -> Client {
+    Client::builder(url)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .unwrap()
+}
 
 fn env_url(name: &str) -> Option<String> {
     match std::env::var(name) {
@@ -46,7 +56,7 @@ async fn system_endpoints() {
     let Some(url) = env_url("FRIGATE_URL") else {
         return;
     };
-    let c = Client::new(&url).unwrap();
+    let c = client(&url);
     let v = c.version().await.unwrap();
     assert!(
         v.chars().next().is_some_and(|ch| ch.is_ascii_digit()),
@@ -81,7 +91,7 @@ async fn manual_event_lifecycle() {
     let Some(url) = env_url("FRIGATE_URL") else {
         return;
     };
-    let c = Client::new(&url).unwrap();
+    let c = client(&url);
     let id = c
         .create_event(
             "test_cam",
@@ -168,11 +178,113 @@ async fn manual_event_lifecycle() {
 }
 
 #[tokio::test]
+async fn snapshots_and_review_marks() {
+    let Some(url) = env_url("FRIGATE_URL") else {
+        return;
+    };
+    let c = client(&url);
+    // A frame has to be there before a manual event can take its snapshot.
+    until("latest frame", Duration::from_secs(60), || async {
+        c.latest_frame("test_cam", &SnapshotOptions::new())
+            .await
+            .ok()
+    })
+    .await;
+    let id = c
+        .create_event(
+            "test_cam",
+            "package",
+            &CreateEvent::new()
+                .score(0.8)
+                .duration(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+
+    let jpg = until("event snapshot", Duration::from_secs(60), || async {
+        c.event_snapshot(&id, &SnapshotOptions::new().height(120))
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(&jpg[..2], &[0xff, 0xd8]);
+    let webp = c.event_thumbnail(&id, ThumbnailFormat::Webp).await.unwrap();
+    assert_eq!(&webp[..4], b"RIFF");
+    assert_eq!(&webp[8..12], b"WEBP");
+    let thumb = c.event_thumbnail(&id, ThumbnailFormat::Jpg).await.unwrap();
+    assert_eq!(&thumb[..2], &[0xff, 0xd8]);
+    let missing = c
+        .event_snapshot("1.0-nosuchevent", &SnapshotOptions::new())
+        .await
+        .unwrap_err();
+    assert!(missing.is_not_found(), "{missing}");
+
+    // Wait for the review item to close, so the marks below don't race Frigate's own updates to it.
+    let review = until("closed review item", Duration::from_secs(90), || async {
+        c.review_for_event(&id)
+            .await
+            .ok()
+            .filter(|r| !r.in_progress())
+    })
+    .await;
+    assert!(review.data.detections.contains(&id));
+    assert_eq!(c.review(&review.id).await.unwrap().id, review.id);
+
+    // Frigate queues database writes, so a mark can take a few seconds to show up in the list.
+    let after = review.start_time.offset(-60.0);
+    let state = |want_reviewed: bool| {
+        let c = c.clone();
+        let rid = review.id.clone();
+        async move {
+            let q = |reviewed: bool| {
+                ReviewsQuery::new()
+                    .cameras(["test_cam"])
+                    .after(after)
+                    .reviewed(reviewed)
+            };
+            let find = |list: Vec<frigate_client::ReviewSegment>| {
+                list.into_iter()
+                    .find(|r| r.id == rid)
+                    .map(|r| r.has_been_reviewed)
+            };
+            let yes = find(c.reviews(&q(true)).await.ok()?);
+            let no = find(c.reviews(&q(false)).await.ok()?);
+            let ok = if want_reviewed {
+                yes == Some(true) && no.is_none()
+            } else {
+                no == Some(false) && yes.is_none()
+            };
+            ok.then_some(())
+        }
+    };
+    until("unreviewed at first", Duration::from_secs(30), || {
+        state(false)
+    })
+    .await;
+    c.mark_reviewed([review.id.as_str()]).await.unwrap();
+    until("marked reviewed", Duration::from_secs(30), || state(true)).await;
+    // Marking again is fine.
+    c.mark_reviewed([review.id.as_str()]).await.unwrap();
+    c.mark_unreviewed([review.id.as_str()]).await.unwrap();
+    until("marked unreviewed", Duration::from_secs(30), || {
+        state(false)
+    })
+    .await;
+
+    c.delete_event(&id).await.unwrap();
+    eprintln!(
+        "snapshots and review marks ok: {id}, snapshot {} bytes, review {}",
+        jpg.len(),
+        review.id
+    );
+}
+
+#[tokio::test]
 async fn recordings() {
     let Some(url) = env_url("FRIGATE_URL") else {
         return;
     };
-    let c = Client::new(&url).unwrap();
+    let c = client(&url);
     let recs = until("recordings", Duration::from_secs(120), || async {
         c.recordings("test_cam", None, None)
             .await
@@ -230,6 +342,7 @@ async fn auth_port() {
     let http = insecure_http;
 
     let anon = Client::builder(&url)
+        .timeout(REQUEST_TIMEOUT)
         .http_client(http())
         .proxy_auth(proxy())
         .build()
@@ -237,6 +350,7 @@ async fn auth_port() {
     assert!(anon.stats().await.unwrap_err().is_unauthorized());
 
     let c = Client::builder(&url)
+        .timeout(REQUEST_TIMEOUT)
         .http_client(http())
         .proxy_auth(proxy())
         .login(&user, &password)
@@ -248,6 +362,7 @@ async fn auth_port() {
     let token = c.token().expect("token after login");
 
     let again = Client::builder(&url)
+        .timeout(REQUEST_TIMEOUT)
         .http_client(http())
         .proxy_auth(proxy())
         .token(token)
@@ -270,7 +385,11 @@ async fn proxy_secret_and_cookie_refresh() {
     };
     let user = std::env::var("FRIGATE_USER").unwrap();
     let password = std::env::var("FRIGATE_PASSWORD").unwrap();
-    let builder = || Client::builder(&url).http_client(insecure_http());
+    let builder = || {
+        Client::builder(&url)
+            .timeout(REQUEST_TIMEOUT)
+            .http_client(insecure_http())
+    };
 
     // Login itself doesn't check the proxy secret.
     let token = builder()

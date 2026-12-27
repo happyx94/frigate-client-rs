@@ -1,6 +1,6 @@
 [package]
 name = "frigate-client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Unofficial async Rust client for the Frigate NVR HTTP API: events, review items, recordings, snapshots, stats"
@@ -31,7 +31,7 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 wiremock = "0.6"
 
 [package.metadata.docs.rs]

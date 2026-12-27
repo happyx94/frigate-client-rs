@@ -39,6 +39,14 @@ pub enum Error {
     /// A shared re-login run by another task failed without an HTTP status.
     #[error("frigate: login failed: {0}")]
     LoginFailed(String),
+    /// A response body was bigger than [`ClientBuilder::max_response_size`](crate::ClientBuilder::max_response_size).
+    #[error("frigate: {context}: response is larger than {limit} bytes")]
+    TooLarge {
+        /// Method and path of the call.
+        context: String,
+        /// The cap that was hit, in bytes.
+        limit: usize,
+    },
     /// Login returned 2xx but no token cookie.
     #[error("frigate: login succeeded but no token cookie came back")]
     NoToken,

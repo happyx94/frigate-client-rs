@@ -165,6 +165,11 @@ match frigate.event(id).await {
 `event_clip`, `review_clip` and `recording_clip` return the `reqwest::Response`
 so you can stream it with `bytes_stream()` instead of holding the MP4 in memory.
 
+Everything else is read into memory, up to 64 MiB per response by default. A
+bigger body fails with `Error::TooLarge` instead of using up memory, say when
+the base URL points at the wrong server. Change it with
+`ClientBuilder::max_response_size`, or pass `None` for no cap.
+
 ## What's covered
 
 | Group | Calls |
@@ -177,8 +182,10 @@ so you can stream it with `bytes_stream()` instead of holding the MP4 in memory.
 | Anything else | `get_json`, `request` |
 
 Response types keep fields this version doesn't know about in `extra`, so a new
-Frigate release doesn't break decoding. Times are `Timestamp` (Unix seconds as
-`f64`, like Frigate) and convert to and from `SystemTime`.
+Frigate release doesn't break decoding. They are `#[non_exhaustive]`, so to
+build one for a test, start from `Default::default()` and set the fields. Times
+are `Timestamp` (Unix seconds as `f64`, like Frigate) and convert to and from
+`SystemTime`.
 
 ## License
 
