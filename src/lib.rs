@@ -29,6 +29,12 @@
 //! thumbnails, clips and the latest frame. Anything else goes through [`Client::get_json`] or
 //! [`Client::request`].
 //!
+//! ## MQTT and websocket messages
+//!
+//! [`messages`] decodes what Frigate publishes on MQTT and on its `/ws` websocket: events,
+//! reviews, tracked object updates (face, plate, classification, GenAI description), triggers and
+//! availability. It works with any MQTT or websocket client and needs no extra dependencies.
+//!
 //! ## Auth
 //!
 //! Frigate's internal port (5000) has no auth. The main port (8971) wants a JWT: use
@@ -57,6 +63,7 @@ mod error;
 mod events;
 mod exports;
 mod media;
+pub mod messages;
 mod recordings;
 mod reviews;
 mod system;

@@ -107,7 +107,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build tests
-        run: cargo test --test integration --no-run
+        run: cargo test --test integration --test ws_live --no-run
       - name: Start Frigate
         run: |
           pw=$(openssl rand -hex 16)
@@ -130,6 +130,12 @@ jobs:
             http://127.0.0.1:5000/api/users
       - name: Integration tests
         run: cargo test --test integration -- --nocapture --test-threads=1
+      - name: Record websocket frames
+        run: python3 integration/ws_capture.py http://127.0.0.1:5000 /tmp/frigate/ws.jsonl
+      - name: Decode recorded frames
+        env:
+          FRIGATE_WS_CAPTURE: /tmp/frigate/ws.jsonl
+        run: cargo test --test ws_live -- --nocapture
       - name: Frigate logs
         if: failure()
         run: |

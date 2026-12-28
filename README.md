@@ -18,7 +18,7 @@ Also in Go, TypeScript and Swift, see [Other languages](#other-languages).
 
 ```toml
 [dependencies]
-frigate-client = "0.4"
+frigate-client = "0.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -199,6 +199,31 @@ Drop the `wait_for_export` future to cancel it. Renaming and deleting need an
 admin. Frigate 0.18 moved timelapse, delete and the export jobs to new
 endpoints; the client falls back to the older ones by itself.
 
+## MQTT and websocket
+
+`messages::decode_mqtt` turns a Frigate MQTT message into a typed value. It works
+with any MQTT client, for example [rumqttc](https://crates.io/crates/rumqttc):
+
+```rust,ignore
+use frigate_client::messages::{decode_mqtt, Message};
+
+match decode_mqtt("frigate", &publish.topic, &publish.payload) {
+    Ok(Message::Review(r)) if r.became_alert() => notify(&r.after.camera, &r.after.data.objects),
+    Ok(Message::Event(e)) => {
+        for zone in e.zones_entered() {
+            println!("{} entered {zone}", e.after.label);
+        }
+    }
+    Ok(_) => {}
+    // err.is_unhandled_topic() for counts, ON/OFF states and so on
+    Err(_) => {}
+}
+```
+
+Handled topics: `events`, `reviews`, `tracked_object_update`, `triggers` and
+`available`. For Frigate's websocket at `/ws`, pass each text frame to
+`messages::decode_ws`. No extra dependencies either way.
+
 ## What's covered
 
 | Group | Calls |
@@ -229,7 +254,7 @@ exports, media, system info and login or proxy auth. They differ in what else th
 | --- | --- | --- | --- | --- |
 | Go | [frigate-client-go](https://github.com/happyx94/frigate-client-go) | [pkg.go.dev](https://pkg.go.dev/github.com/happyx94/frigate-client-go) | Yes | Standard library only, Go 1.22+ |
 | TypeScript / JavaScript | [frigate-client-js](https://github.com/happyx94/frigate-client-js) | [npm: `frigate-client`](https://www.npmjs.com/package/frigate-client) | Yes | No dependencies, Node 20+, Deno, Bun, browsers |
-| Swift | [frigate-client-swift](https://github.com/happyx94/frigate-client-swift) | [Swift Package Index: `FrigateKit`](https://swiftpackageindex.com/happyx94/frigate-client-swift) | No | No dependencies, Apple platforms, Linux, Android |
+| Swift | [frigate-client-swift](https://github.com/happyx94/frigate-client-swift) | [Swift Package Index: `FrigateKit`](https://swiftpackageindex.com/happyx94/frigate-client-swift) | Yes | No dependencies, Apple platforms, Linux, Android |
 
 ## License
 

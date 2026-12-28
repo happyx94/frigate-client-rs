@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- `messages` module with decoders for what Frigate publishes on MQTT and on
+  its `/ws` websocket, matching the Go and TypeScript clients. `decode_mqtt`
+  handles `events`, `reviews`, `tracked_object_update`, `triggers` and
+  `available`, and `decode_ws` handles websocket frames whether the payload
+  comes as a JSON string or an object. Other topics give
+  `MessageError::UnhandledTopic` with the raw payload.
+- `EventMessage::zones_entered`, `ReviewMessage::became_alert` and
+  `TrackedObject::plate_score`. Sub labels and plates decode from a plain
+  string or a `[name, score]` pair into `ScoredName`.
+- Works with any MQTT or websocket crate and adds no dependencies.
+
+### CI
+
+- The real-Frigate job records websocket frames while it creates and ends a
+  manual event, then checks every frame decodes and a review came through.
+
 ## 0.4.0
 
 ### Added
