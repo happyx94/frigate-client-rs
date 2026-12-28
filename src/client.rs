@@ -517,15 +517,14 @@ fn looks_like_jwt(s: &str) -> bool {
 }
 
 fn parse_base(raw: &str) -> Result<Url> {
+    // Errors here never repeat the URL, since it may hold a password or token.
     let raw = raw.trim();
-    let mut u = Url::parse(raw).map_err(|e| Error::Config(format!("bad base URL {raw:?}: {e}")))?;
+    let mut u = Url::parse(raw).map_err(|e| Error::Config(format!("bad base URL: {e}")))?;
     if u.scheme() != "http" && u.scheme() != "https" {
-        return Err(Error::Config(format!(
-            "base URL needs http or https, got {raw:?}"
-        )));
+        return Err(Error::Config("base URL needs http or https".into()));
     }
     if u.host_str().is_none_or(str::is_empty) {
-        return Err(Error::Config(format!("base URL has no host: {raw:?}")));
+        return Err(Error::Config("base URL has no host".into()));
     }
     if !u.username().is_empty() || u.password().is_some() {
         return Err(Error::Config(
@@ -1061,6 +1060,20 @@ mod tests {
         assert!(Client::new("frigate:5000").is_err());
         assert!(Client::new("http://user:pw@h").is_err());
         assert!(Client::new("not a url").is_err());
+    }
+
+    #[test]
+    fn base_url_errors_never_repeat_the_url() {
+        for raw in [
+            "nvr:hunter2@frigate:5000",
+            "ftp://u:hunter2@h",
+            "http://u:hunter2@",
+            "http://u:hunter2@[::1",
+            "hunter2 not a url",
+        ] {
+            let err = Client::new(raw).unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{raw:?} gave {err:?}");
+        }
     }
 
     #[test]

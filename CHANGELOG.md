@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1
+
+### Fixed
+
+- Base URL errors no longer repeat the URL. A URL with a password and no
+  host, or with the wrong scheme, ended up in `Error::Config`.
+
 ## 0.6.0
 
 ### Added
