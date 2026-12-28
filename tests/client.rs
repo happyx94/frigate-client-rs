@@ -465,7 +465,7 @@ async fn recording_gaps() {
     let scale_of = |q: Option<f64>| {
         let c = &c;
         async move {
-            c.recording_gaps(&[], Some(Timestamp(0.0)), Some(Timestamp(10.0)), q)
+            c.recording_gaps(&[], Some(Timestamp(1.0)), Some(Timestamp(10.0)), q)
                 .await
                 .unwrap();
         }
@@ -504,11 +504,15 @@ async fn recording_gaps() {
 }
 
 #[tokio::test]
-async fn recording_gaps_need_finite_times() {
+async fn recording_gaps_need_bounds_in_range() {
     let (server, c) = setup().await;
     for (a, b) in [
-        (Some(0.0), Some(f64::INFINITY)),
+        (Some(1.0), Some(f64::INFINITY)),
         (Some(f64::NAN), Some(10.0)),
+        (Some(0.0), Some(10.0)),
+        (Some(-5.0), Some(10.0)),
+        (Some(1.0), Some(253_402_300_800.0)),
+        (None, Some(-1.0)),
     ] {
         let err = c
             .recording_gaps(&[], a.map(Timestamp), b.map(Timestamp), None)

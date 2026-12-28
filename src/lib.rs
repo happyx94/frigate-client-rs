@@ -24,7 +24,8 @@
 //!
 //! What's covered: version, config, camera names, stats; events (list with filters, get, delete,
 //! sub label, description, retain, manual create/end); review items (list, get, by event, mark
-//! reviewed); recordings (segments, hourly summary, days, gaps, clip URL and download); snapshots,
+//! reviewed); recordings (segments, hourly summary, days, gaps, clip URL and download); exports
+//! (start, wait, list, rename, delete, stream the MP4); snapshots,
 //! thumbnails, clips and the latest frame. Anything else goes through [`Client::get_json`] or
 //! [`Client::request`].
 //!
@@ -54,6 +55,7 @@
 mod client;
 mod error;
 mod events;
+mod exports;
 mod media;
 mod recordings;
 mod reviews;
@@ -66,6 +68,7 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use events::{CreateEvent, Event, EventData, EventsQuery};
+pub use exports::{Export, ExportJob, ExportOptions};
 pub use media::{SnapshotOptions, ThumbnailFormat};
 pub use recordings::{Recording, RecordingDay, RecordingGap, RecordingHour};
 pub use reviews::{ReviewData, ReviewSegment, ReviewsQuery};

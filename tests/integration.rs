@@ -8,8 +8,8 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use frigate_client::{
-    Client, CreateEvent, EventsQuery, ProxyAuth, ReviewsQuery, SnapshotOptions, ThumbnailFormat,
-    Timestamp, TokenTransport,
+    Client, CreateEvent, Error, EventsQuery, ExportOptions, ProxyAuth, ReviewsQuery,
+    SnapshotOptions, ThumbnailFormat, Timestamp, TokenTransport,
 };
 
 /// So a stuck request fails the test instead of hanging the job.
@@ -401,6 +401,118 @@ fn insecure_http() -> frigate_client::reqwest::Client {
         .danger_accept_invalid_certs(true)
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn exports() {
+    let (Some(url), Some(auth_url)) = (env_url("FRIGATE_URL"), env_url("FRIGATE_AUTH_URL")) else {
+        return;
+    };
+    // The internal port acts as admin, which renaming and deleting need.
+    let admin = client(&url);
+    let viewer = Client::builder(&auth_url)
+        .timeout(REQUEST_TIMEOUT)
+        .http_client(insecure_http())
+        .proxy_auth(proxy())
+        .login(
+            std::env::var("FRIGATE_USER").unwrap(),
+            std::env::var("FRIGATE_PASSWORD").unwrap(),
+        )
+        .build()
+        .unwrap();
+
+    let recs = until("two recordings", Duration::from_secs(180), || async {
+        let r = admin.recordings("test_cam", None, None).await.ok()?;
+        (r.len() >= 2).then_some(r)
+    })
+    .await;
+    let (start, end) = (recs[0].start_time, recs[1].end_time);
+    let wait = |id: String| {
+        let viewer = &viewer;
+        async move {
+            viewer
+                .wait_for_export(&id, Duration::from_millis(500), Duration::from_secs(120))
+                .await
+                .unwrap_or_else(|e| panic!("wait {id}: {e}"))
+        }
+    };
+
+    // A viewer can export a camera it can see.
+    let id = viewer
+        .start_export(
+            "test_cam",
+            start,
+            end,
+            &ExportOptions::new().name("ci export"),
+        )
+        .await
+        .unwrap();
+    let e = wait(id.clone()).await;
+    assert_eq!(
+        (e.id.as_str(), e.camera.as_str(), e.name.as_str()),
+        (id.as_str(), "test_cam", "ci export")
+    );
+    assert!(!e.in_progress && !e.video_path.is_empty(), "{e:?}");
+    assert!(viewer.exports().await.unwrap().iter().any(|x| x.id == id));
+
+    // The file is served next to the API, behind the same auth, and streamed.
+    let mut resp = viewer.export_video(&e).await.unwrap();
+    let mut head = Vec::new();
+    while head.len() < 1024 {
+        match resp.chunk().await.unwrap() {
+            Some(c) => head.extend_from_slice(&c),
+            None => break,
+        }
+    }
+    assert!(
+        head.len() >= 1024 && &head[4..8] == b"ftyp",
+        "{} bytes",
+        head.len()
+    );
+    drop(resp);
+
+    // Renaming needs an admin.
+    let err = viewer.rename_export(&id, "renamed").await.unwrap_err();
+    assert_eq!(err.status().map(|s| s.as_u16()), Some(403), "{err}");
+    admin.rename_export(&id, "renamed").await.unwrap();
+    assert_eq!(viewer.export(&id).await.unwrap().name, "renamed");
+
+    // A timelapse goes through the custom endpoint on 0.18.
+    let tl = admin
+        .start_export(
+            "test_cam",
+            start,
+            end,
+            &ExportOptions::new().name("ci timelapse").timelapse(true),
+        )
+        .await
+        .unwrap();
+    let t = wait(tl.clone()).await;
+    assert!(t.name == "ci timelapse" && !t.in_progress, "{t:?}");
+
+    // Nothing recorded in 1970.
+    let err = viewer
+        .start_export(
+            "test_cam",
+            Timestamp(1000.0),
+            Timestamp(1030.0),
+            &ExportOptions::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status().map(|s| s.as_u16()), Some(400), "{err}");
+    // Out of range bounds never leave the client.
+    let err = viewer
+        .start_export("test_cam", Timestamp(0.0), end, &ExportOptions::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Config(_)), "{err}");
+
+    for x in [&id, &tl] {
+        admin.delete_export(x).await.unwrap();
+        assert!(viewer.export(x).await.unwrap_err().is_not_found());
+    }
+    eprintln!("exports ok");
 }
 
 #[tokio::test]

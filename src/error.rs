@@ -47,6 +47,19 @@ pub enum Error {
         /// The cap that was hit, in bytes.
         limit: usize,
     },
+    /// A wait such as [`Client::wait_for_export`](crate::Client::wait_for_export) ran out of time.
+    #[error("frigate: {0}")]
+    Timeout(String),
+    /// Frigate reported an export job as failed or cancelled.
+    #[error("frigate: export {id} {status}{}", if message.is_empty() { String::new() } else { format!(": {message}") })]
+    ExportFailed {
+        /// Export ID.
+        id: String,
+        /// `failed` or `cancelled`.
+        status: String,
+        /// Frigate's error message, often empty.
+        message: String,
+    },
     /// Login returned 2xx but no token cookie.
     #[error("frigate: login succeeded but no token cookie came back")]
     NoToken,

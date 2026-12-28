@@ -659,6 +659,15 @@ impl Client {
         s
     }
 
+    /// The server root for a path Frigate serves outside `/api`, such as `/exports/<file>.mp4`.
+    pub(crate) fn root_url(&self, path: &str) -> String {
+        let base = self.inner.base.as_str();
+        let root = base.strip_suffix("/api").unwrap_or(base);
+        let mut s = root.to_owned();
+        s.extend(utf8_percent_encode(path, PATH));
+        s
+    }
+
     /// Logs in and keeps the JWT Frigate returns for later requests. Returns the token so you can
     /// store it and pass it to [`ClientBuilder::token`] next time.
     pub async fn login(&self, user: &str, password: &str) -> Result<String> {
@@ -736,7 +745,19 @@ impl Client {
         query: &[(&str, &str)],
         body: Option<Bytes>,
     ) -> Result<reqwest::Response> {
-        let url = self.url(path, query);
+        self.send_url(method, &self.url(path, query), body, false)
+            .await
+    }
+
+    /// Sends to a full URL, logging in again once on a 401 when credentials are set. `fresh` skips
+    /// the 5 second cache Frigate's nginx keeps for JSON GETs, so a change made a moment ago shows.
+    pub(crate) async fn send_url(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Bytes>,
+        fresh: bool,
+    ) -> Result<reqwest::Response> {
         let mut attempt = 0;
         loop {
             let sent = self.token();
@@ -744,9 +765,12 @@ impl Client {
             let mut req = self
                 .inner
                 .http
-                .request(method.clone(), &url)
+                .request(method.clone(), url)
                 .headers(self.headers_for(sent.as_deref()))
                 .header(header::USER_AGENT, &self.inner.user_agent);
+            if fresh {
+                req = req.header("x-cache-bypass", "1");
+            }
             if let Some(b) = &body {
                 req = req
                     .header(header::CONTENT_TYPE, "application/json")
@@ -831,6 +855,18 @@ impl Client {
         query: &[(&str, &str)],
     ) -> Result<T> {
         self.send_json(Method::GET, path, query, None).await
+    }
+
+    /// Like [`get_json`](Self::get_json), skipping Frigate's short API cache.
+    pub(crate) async fn get_json_fresh<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .send_url(Method::GET, &self.url(path, &[]), None, true)
+            .await?;
+        let bytes = self.read_body(resp, &Method::GET, path).await?;
+        serde_json::from_slice(&bytes).map_err(|e| Error::Decode {
+            context: format!("GET {path}"),
+            source: e,
+        })
     }
 
     pub(crate) async fn send_json<T: DeserializeOwned>(

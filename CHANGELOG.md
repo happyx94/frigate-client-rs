@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- Exports: `start_export` exports a camera's footage between two times,
+  optionally from the preview footage or as a 25x timelapse.
+  `wait_for_export` polls until the file is ready, with a timeout, and stops
+  when the future is dropped. `exports` and `export` read them, `export_video`
+  streams the MP4 (not capped) and `export_video_url` links to it.
+  `rename_export` and `delete_export` need an admin. `export_job` reads a
+  queued export's progress on Frigate 0.18.
+- Works with the 0.18 endpoints and the older ones: timelapse falls back to
+  the old playback option, delete to the old per-export DELETE, and rename
+  checks the version for 0.15's form.
+- Export reads skip the 5 second cache Frigate's nginx keeps for API answers.
+- `Error::Timeout` and `Error::ExportFailed`.
+
+### Changed
+
+- `recording_gaps` needs both bounds after the Unix epoch and before the year
+  10000, like the Go client. A bound of 0 used to mean not set to Frigate.
+
+### CI
+
+- The real-Frigate test makes an export and a timelapse, downloads one,
+  renames it and deletes both.
+
 ## 0.3.1
 
 ### Fixed

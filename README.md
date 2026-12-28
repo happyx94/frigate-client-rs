@@ -19,7 +19,7 @@ and [frigate-client](https://github.com/happyx94/frigate-client-js) for TypeScri
 
 ```toml
 [dependencies]
-frigate-client = "0.2"
+frigate-client = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -162,13 +162,43 @@ match frigate.event(id).await {
 
 ### Big downloads
 
-`event_clip`, `review_clip` and `recording_clip` return the `reqwest::Response`
+`event_clip`, `review_clip`, `recording_clip` and `export_video` return the `reqwest::Response`
 so you can stream it with `bytes_stream()` instead of holding the MP4 in memory.
 
 Everything else is read into memory, up to 64 MiB per response by default. A
 bigger body fails with `Error::TooLarge` instead of using up memory, say when
 the base URL points at the wrong server. Change it with
 `ClientBuilder::max_response_size`, or pass `None` for no cap.
+
+### Exports
+
+Frigate keeps exports as saved MP4s. Starting one returns at once; the file is
+written in the background.
+
+```rust
+use std::time::Duration;
+use frigate_client::{Client, ExportOptions, Timestamp};
+
+async fn last_minute(frigate: &Client) -> frigate_client::Result<()> {
+    let end = Timestamp::now();
+    let opts = ExportOptions::new().name("Porch");
+    let id = frigate
+        .start_export("front_door", end.offset(-60.0), end, &opts)
+        .await?;
+    let export = frigate
+        .wait_for_export(&id, Duration::from_secs(1), Duration::from_secs(300))
+        .await?;
+    let mut mp4 = frigate.export_video(&export).await?;
+    while let Some(chunk) = mp4.chunk().await? {
+        // write chunk somewhere
+    }
+    frigate.delete_export(&id).await
+}
+```
+
+Drop the `wait_for_export` future to cancel it. Renaming and deleting need an
+admin. Frigate 0.18 moved timelapse, delete and the export jobs to new
+endpoints; the client falls back to the older ones by itself.
 
 ## What's covered
 
@@ -178,6 +208,7 @@ the base URL points at the wrong server. Change it with
 | Events | `events` (cameras, labels, sub labels, zones, time range, clip/snapshot/in progress/retained, score, sort, paging), `event`, `delete_event`, `set_sub_label`, `set_description`, `retain_event`, `create_event`, `end_event` |
 | Review | `reviews` (cameras, labels, zones, severity, reviewed, time range), `review`, `review_for_event`, `mark_reviewed`, `mark_unreviewed` |
 | Recordings | `recordings`, `recordings_summary` (by hour), `recording_days`, `recording_gaps` (Frigate 0.17+), `recording_clip`, `recording_clip_url` |
+| Exports | `exports`, `export`, `start_export` (preview, 25x timelapse), `wait_for_export`, `export_job` (Frigate 0.18+), `rename_export`, `delete_export`, `export_video`, `export_video_url` |
 | Media | `event_snapshot`, `snapshot_url`, `event_thumbnail`, `event_clip`, `clip_url`, `review_clip`, `latest_frame` |
 | Anything else | `get_json`, `request` |
 

@@ -194,9 +194,10 @@ impl Client {
     /// whole seconds with a minimum of one; `None`, zero or less uses its
     /// default of 30. Gap edges fall on those steps and are cut to whole
     /// seconds, so the first gap can start just before `after` and the last can
-    /// end just before `before`. Frigate treats a bound of 0 as not set. A long
-    /// range at a small scale is slow on the server. Fails with
-    /// [`Error::Config`] for a NaN or infinite bound. Needs Frigate 0.17 or newer.
+    /// end just before `before`. A long range at a small scale is slow on the
+    /// server, so both bounds must be after the Unix epoch and before the year
+    /// 10000; anything else, NaN included, fails with [`Error::Config`] before
+    /// sending. Needs Frigate 0.17 or newer.
     pub async fn recording_gaps(
         &self,
         cameras: &[&str],
@@ -206,11 +207,13 @@ impl Client {
     ) -> Result<Vec<RecordingGap>> {
         let before = before.unwrap_or_else(Timestamp::now);
         let after = after.unwrap_or(before.offset(-3600.0));
-        // Frigate walks the range step by step, so an infinite bound would never finish.
-        if !after.0.is_finite() || !before.0.is_finite() {
-            return Err(Error::Config(format!(
-                "recording gaps need finite times, got {after} to {before}"
-            )));
+        // Frigate walks the range step by step, so a far-off bound would take forever.
+        for t in [after, before] {
+            if !crate::exports::in_range(t) {
+                return Err(Error::Config(format!(
+                    "recording gaps need times after the Unix epoch and before the year 10000, got {after} to {before}"
+                )));
+            }
         }
         let (a, b) = (after.to_string(), before.to_string());
         let cams = if cameras.is_empty() {
