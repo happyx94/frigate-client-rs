@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,7 @@ use crate::types::{Timestamp, nullable};
 
 /// A saved export: an MP4 that Frigate cut from a camera's recordings and keeps until it is deleted.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ExportWire")]
 #[non_exhaustive]
 pub struct Export {
     /// Export ID, such as `front_door_a1b2c3`.
@@ -31,9 +33,65 @@ pub struct Export {
     /// True while Frigate is still writing the file.
     #[serde(default, deserialize_with = "nullable")]
     pub in_progress: bool,
+    /// The export case the export is in, if any. Cases need Frigate 0.18. Read from
+    /// `export_case`, which Frigate sends as an ID in lists and as the whole case for a single
+    /// export (that raw value stays in `extra`), or from `export_case_id`.
+    #[serde(rename = "export_case_id", skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
     /// Fields not listed above, such as `export_case` on Frigate 0.18.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// What Frigate sends for an export, before the case is worked out.
+#[derive(Deserialize)]
+struct ExportWire {
+    id: String,
+    #[serde(default, deserialize_with = "nullable")]
+    camera: String,
+    #[serde(default, deserialize_with = "nullable")]
+    name: String,
+    #[serde(default)]
+    date: Timestamp,
+    #[serde(default, deserialize_with = "nullable")]
+    video_path: String,
+    #[serde(default, deserialize_with = "nullable")]
+    thumb_path: String,
+    #[serde(default, deserialize_with = "nullable")]
+    in_progress: bool,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl From<ExportWire> for Export {
+    fn from(w: ExportWire) -> Self {
+        let mut extra = w.extra;
+        let case_id = match extra.remove("export_case_id") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s),
+            _ => case_ref(extra.get("export_case")),
+        };
+        Export {
+            id: w.id,
+            camera: w.camera,
+            name: w.name,
+            date: w.date,
+            video_path: w.video_path,
+            thumb_path: w.thumb_path,
+            in_progress: w.in_progress,
+            case_id,
+            extra,
+        }
+    }
+}
+
+/// The case ID from `export_case`: a string, or an object with an `id`.
+fn case_ref(v: Option<&serde_json::Value>) -> Option<String> {
+    let id = match v? {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Object(m) => m.get("id")?.as_str()?,
+        _ => return None,
+    };
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 /// The state of a queued or recent export, from [`Client::export_job`]. Frigate 0.18 added export
@@ -67,6 +125,22 @@ pub struct ExportJob {
     /// 0 to 100.
     #[serde(default, deserialize_with = "nullable")]
     pub progress_percent: f64,
+    /// The kind of job, `export` for now.
+    #[serde(default, deserialize_with = "nullable")]
+    pub job_type: String,
+    /// The export case the export goes into, if any.
+    #[serde(
+        rename = "export_case_id",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub case_id: Option<String>,
+    /// Start of the range that was asked for.
+    #[serde(rename = "request_start_time", default)]
+    pub request_start: Timestamp,
+    /// End of the range that was asked for.
+    #[serde(rename = "request_end_time", default)]
+    pub request_end: Timestamp,
     /// Fields not listed above.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -83,6 +157,9 @@ pub struct ExportOptions {
     /// Speed the export up 25 times. On Frigate 0.18 this uses the custom export endpoint with
     /// Frigate's default timelapse settings; older servers get the `timelapse_25x` playback option.
     pub timelapse: bool,
+    /// Put the export in an existing export case. Frigate allows this for admins only. Needs
+    /// Frigate 0.18; older servers would drop it, so [`Client::start_export`] returns [`Error::Unsupported`] there instead.
+    pub case_id: Option<String>,
 }
 
 impl ExportOptions {
@@ -108,6 +185,12 @@ impl ExportOptions {
         self.timelapse = on;
         self
     }
+
+    /// Puts the export in an existing export case (Frigate 0.18, admins only).
+    pub fn case_id(mut self, id: impl Into<String>) -> Self {
+        self.case_id = Some(id.into());
+        self
+    }
 }
 
 /// Unix seconds of 10000-01-01T00:00:00Z.
@@ -118,7 +201,7 @@ pub(crate) fn in_range(t: Timestamp) -> bool {
     t.0 > 0.0 && t.0 < YEAR_10000
 }
 
-fn check_range(start: Timestamp, end: Timestamp) -> Result<()> {
+pub(crate) fn check_range(start: Timestamp, end: Timestamp) -> Result<()> {
     for t in [start, end] {
         if !in_range(t) {
             return Err(Error::Config(format!(
@@ -154,6 +237,86 @@ fn frigate_not_found(e: &Error) -> bool {
     matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message: Some(m), .. } if m != "Not Found")
 }
 
+/// A 404 from the framework for a route the server doesn't have, rather than one Frigate sent
+/// about a missing thing.
+fn missing_route(e: &Error) -> bool {
+    matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message, .. }
+        if message.as_deref().is_none_or(|m| m == "Not Found"))
+}
+
+fn method_not_allowed(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Api {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            ..
+        }
+    )
+}
+
+/// Turns what an older server answers for a missing 0.18 route (a bare 404, or a 405 where the
+/// path collides with an older route) into [`Error::Unsupported`].
+pub(crate) fn or_unsupported(feature: &'static str, e: Error) -> Error {
+    if missing_route(&e) || method_not_allowed(&e) {
+        Error::Unsupported {
+            feature,
+            version: "0.18",
+            source: Some(Box::new(e)),
+        }
+    } else {
+        e
+    }
+}
+
+/// Checks a list of IDs before it is sent and drops repeats, keeping the order. Frigate compares
+/// how many exports it found with how many IDs it got, so a repeated ID would read as unknown.
+pub(crate) fn check_ids<'a, S: AsRef<str>>(call: &str, ids: &'a [S]) -> Result<Vec<&'a str>> {
+    if ids.is_empty() {
+        return Err(Error::Config(format!("{call} needs at least one ID")));
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(ids.len());
+    for id in ids.iter().map(AsRef::as_ref) {
+        if id.is_empty() {
+            return Err(Error::Config(format!("{call} got an empty ID")));
+        }
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves `.` and `..` in an absolute path, like Go's `path.Clean`.
+fn clean_path(p: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for s in p.split('/') {
+        match s {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Maps the thumbnail's path on the Frigate host to the path nginx serves it under:
+/// `/media/frigate/clips/export/x.webp` is served at `/clips/export/x.webp`.
+fn export_thumb_path(e: &Export) -> Option<String> {
+    if let Some(rest) = e.thumb_path.strip_prefix("/media/frigate/") {
+        let rest = clean_path(rest);
+        if rest.starts_with("/clips/") {
+            return Some(rest);
+        }
+    }
+    let base = e.thumb_path.rsplit('/').next().unwrap_or_default();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    Some(format!("/clips/export/{}", seg(base).ok()?))
+}
+
 fn export_file_path(e: &Export) -> Result<String> {
     let base = e.video_path.rsplit('/').next().unwrap_or_default();
     if base.is_empty() || base == "." || base == ".." {
@@ -166,19 +329,35 @@ impl Client {
     /// All exports on cameras the user can see, newest first. Export reads skip the short cache
     /// Frigate keeps for API answers, so they show changes made a moment ago.
     pub async fn exports(&self) -> Result<Vec<Export>> {
-        let list: Option<Vec<Export>> = self.get_json_fresh("/exports").await?;
+        let list: Option<Vec<Export>> = self.get_json_fresh("/exports", &[]).await?;
         Ok(list.unwrap_or_default())
     }
 
     /// One export. A missing one is an [`Error::Api`] for which [`Error::is_not_found`] is true.
     pub async fn export(&self, id: &str) -> Result<Export> {
-        self.get_json_fresh(&format!("/exports/{}", seg(id)?)).await
+        let err = match self
+            .get_json_fresh(&format!("/exports/{}", seg(id)?), &[])
+            .await
+        {
+            Ok(e) => return Ok(e),
+            Err(e) => e,
+        };
+        // Frigate 0.18.4 answers 500 for an export that is in a case, because it can't encode the
+        // case's dates. The list has the same fields, so look there before giving up.
+        if err.status() == Some(StatusCode::INTERNAL_SERVER_ERROR) {
+            if let Ok(list) = self.exports().await {
+                if let Some(e) = list.into_iter().find(|e| e.id == id) {
+                    return Ok(e);
+                }
+            }
+        }
+        Err(err)
     }
 
     /// The job behind an export that was started recently. Needs Frigate 0.18 or newer; older
     /// servers answer 404.
     pub async fn export_job(&self, id: &str) -> Result<ExportJob> {
-        self.get_json_fresh(&format!("/jobs/export/{}", seg(id)?))
+        self.get_json_fresh(&format!("/jobs/export/{}", seg(id)?), &[])
             .await
     }
 
@@ -204,6 +383,17 @@ impl Client {
         body.insert("source".into(), source.into());
         if let Some(n) = opts.name.as_deref().filter(|n| !n.is_empty()) {
             body.insert("name".into(), n.into());
+        }
+        if let Some(c) = opts.case_id.as_deref().filter(|c| !c.is_empty()) {
+            // Older servers ignore the field and would file the export under no case.
+            if matches!(self.version().await, Ok(v) if version_before(&v, 0, 18)) {
+                return Err(Error::Unsupported {
+                    feature: "export cases",
+                    version: "0.18",
+                    source: None,
+                });
+            }
+            body.insert("export_case_id".into(), c.into());
         }
         let tail = format!("/{}/start/{start}/end/{end}", seg(camera)?);
         if opts.timelapse {
@@ -328,22 +518,47 @@ impl Client {
     /// Deletes an export and its file. Needs an admin, and Frigate refuses while the export is still
     /// being written.
     pub async fn delete_export(&self, id: &str) -> Result<()> {
-        let body = serde_json::json!({ "ids": [id] });
+        self.delete_exports(&[id]).await
+    }
+
+    /// Deletes several exports and their files in one call. Needs an admin. On Frigate 0.18 it is
+    /// all or nothing: if one ID is unknown (404) or one export is still being written (400), none
+    /// are deleted. Older servers have no bulk delete, so each export is deleted in turn and the
+    /// first failure stops the rest. Repeated IDs are sent once.
+    pub async fn delete_exports<S: AsRef<str>>(&self, ids: &[S]) -> Result<()> {
+        let ids = check_ids("delete_exports", ids)?;
+        let body = serde_json::json!({ "ids": ids });
         match self
             .action(Method::POST, "/exports/delete", Some(&body))
             .await
         {
             // Before 0.18 each export had its own DELETE.
-            Err(Error::Api {
-                status: StatusCode::METHOD_NOT_ALLOWED,
-                ..
-            }) => {
-                self.action(Method::DELETE, &format!("/export/{}", seg(id)?), None)
-                    .await?;
+            Err(e) if method_not_allowed(&e) => {
+                for id in ids {
+                    self.action(Method::DELETE, &format!("/export/{}", seg(id)?), None)
+                        .await?;
+                }
                 Ok(())
             }
             r => r.map(drop),
         }
+    }
+
+    /// URL of an export's thumbnail, a WebP or JPEG image Frigate serves next to the API behind
+    /// the same auth. `None` when the export has no thumbnail. Works on older servers too.
+    pub fn export_thumbnail_url(&self, export: &Export) -> Option<String> {
+        export_thumb_path(export).map(|p| self.root_url(&p))
+    }
+
+    /// Downloads an export's thumbnail. Held to
+    /// [`max_response_size`](crate::ClientBuilder::max_response_size).
+    pub async fn export_thumbnail(&self, export: &Export) -> Result<Bytes> {
+        let path = export_thumb_path(export)
+            .ok_or_else(|| Error::Config(format!("export {} has no thumbnail", export.id)))?;
+        let resp = self
+            .send_url(Method::GET, &self.root_url(&path), None, false)
+            .await?;
+        self.read_body(resp, &Method::GET, &path).await
     }
 
     /// URL of an export's MP4. Frigate serves exports next to the API, behind the same auth.

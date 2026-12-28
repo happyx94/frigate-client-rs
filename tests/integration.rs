@@ -8,8 +8,9 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 use frigate_client::{
-    Client, CreateEvent, Error, EventsQuery, ExportOptions, ProxyAuth, ReviewsQuery,
-    SnapshotOptions, ThumbnailFormat, Timestamp, TokenTransport,
+    BatchExportItem, BatchExportOptions, Client, CreateEvent, Error, EventsQuery, ExportCaseUpdate,
+    ExportOptions, ExportsQuery, ProxyAuth, ReviewsQuery, SnapshotOptions, ThumbnailFormat,
+    Timestamp, TokenTransport,
 };
 
 /// So a stuck request fails the test instead of hanging the job.
@@ -527,6 +528,275 @@ async fn exports_run(url: String, auth_url: String) {
         assert!(viewer.export(x).await.unwrap_err().is_not_found());
     }
     eprintln!("exports ok");
+}
+
+fn viewer_client(auth_url: &str) -> Client {
+    Client::builder(auth_url)
+        .timeout(REQUEST_TIMEOUT)
+        .http_client(insecure_http())
+        .proxy_auth(proxy())
+        .login(
+            std::env::var("FRIGATE_USER").unwrap(),
+            std::env::var("FRIGATE_PASSWORD").unwrap(),
+        )
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn export_cases() {
+    let (Some(url), Some(auth_url)) = (env_url("FRIGATE_URL"), env_url("FRIGATE_AUTH_URL")) else {
+        return;
+    };
+    let run = tokio::spawn(export_cases_run(url.clone(), auth_url)).await;
+    // Deleting the cases with their exports cleans up whatever a failed run left.
+    let admin = client(&url);
+    for k in admin.export_cases().await.unwrap_or_default() {
+        if k.name.starts_with("ci ") {
+            let _ = admin.delete_export_case(&k.id, true).await;
+        }
+    }
+    if let Err(e) = run {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+fn assert_forbidden<T: std::fmt::Debug>(what: &str, r: Result<T, Error>) {
+    let err = r.unwrap_err();
+    assert_eq!(
+        err.status().map(|s| s.as_u16()),
+        Some(403),
+        "viewer {what}: {err}"
+    );
+}
+
+async fn export_cases_run(url: String, auth_url: String) {
+    let admin = client(&url);
+    let viewer = viewer_client(&auth_url);
+    let recs = until("two recordings", Duration::from_secs(180), || async {
+        let r = viewer.recordings("test_cam", None, None).await.ok()?;
+        (r.len() >= 2).then_some(r)
+    })
+    .await;
+    let (start, end) = (recs[0].start_time, recs[1].end_time);
+    let wait = |id: String| {
+        let viewer = &viewer;
+        async move {
+            viewer
+                .wait_for_export(&id, Duration::from_millis(500), Duration::from_secs(120))
+                .await
+                .unwrap_or_else(|e| panic!("wait {id}: {e}"))
+        }
+    };
+    let ids = |q: ExportsQuery| {
+        let viewer = &viewer;
+        async move {
+            viewer
+                .find_exports(&q)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Making a case needs an admin; anyone can read them.
+    assert_forbidden(
+        "create case",
+        viewer.create_export_case("viewer case", None).await,
+    );
+    let kase = admin
+        .create_export_case("ci case", Some("made by CI"))
+        .await
+        .unwrap();
+    assert!(
+        !kase.id.is_empty()
+            && kase.name == "ci case"
+            && kase.description == "made by CI"
+            && !kase.created_at.is_zero(),
+        "{kase:?}"
+    );
+    assert_eq!(viewer.export_case(&kase.id).await.unwrap().name, "ci case");
+    let err = viewer.export_case("no_such_case").await.unwrap_err();
+    assert!(err.is_not_found() && !err.is_unsupported(), "{err:?}");
+    admin
+        .update_export_case(&kase.id, &ExportCaseUpdate::new().name("ci case renamed"))
+        .await
+        .unwrap();
+    let cases = viewer.export_cases().await.unwrap();
+    assert!(
+        cases.iter().any(|k| k.id == kase.id
+            && k.name == "ci case renamed"
+            && k.description == "made by CI"),
+        "{cases:?}"
+    );
+
+    // An export started straight into the case.
+    let id = admin
+        .start_export(
+            "test_cam",
+            start,
+            end,
+            &ExportOptions::new()
+                .name("ci case export")
+                .case_id(&kase.id),
+        )
+        .await
+        .unwrap();
+    let e = wait(id.clone()).await;
+    assert_eq!(e.case_id.as_deref(), Some(kase.id.as_str()), "{e:?}");
+    match viewer
+        .request(
+            frigate_client::reqwest::Method::GET,
+            &format!("/exports/{id}"),
+            &[],
+        )
+        .await
+    {
+        Ok(r) => eprintln!(
+            "GET /exports/{{id}} for an export in a case: {}",
+            r.status()
+        ),
+        Err(err) => eprintln!("GET /exports/{{id}} for an export in a case: {err}"),
+    }
+    assert_eq!(
+        ids(ExportsQuery::new().case_id(&kase.id)).await,
+        [id.as_str()]
+    );
+    assert!(!ids(ExportsQuery::new().unassigned()).await.contains(&id));
+    assert!(
+        ids(ExportsQuery::new().cameras(["not_a_cam"]))
+            .await
+            .is_empty()
+    );
+    let q = ExportsQuery::new()
+        .cameras(["test_cam"])
+        .after(start.offset(-1.0))
+        .before(end);
+    assert!(ids(q).await.contains(&id));
+
+    // The thumbnail is served next to the API.
+    if !e.thumb_path.is_empty() {
+        let img = viewer.export_thumbnail(&e).await.unwrap();
+        assert!(!img.is_empty());
+    }
+
+    // A viewer can batch exports into a new case, but not into an existing one.
+    assert_forbidden(
+        "batch into a case",
+        viewer
+            .start_exports(
+                &[BatchExportItem::new("test_cam", start, end)],
+                &BatchExportOptions::new().case_id(&kase.id),
+            )
+            .await,
+    );
+    let res = viewer
+        .start_exports(
+            &[
+                BatchExportItem::new("test_cam", start, end)
+                    .name("ci batch 1")
+                    .client_item_id("one"),
+                BatchExportItem::new("test_cam", Timestamp(1000.0), Timestamp(1030.0))
+                    .client_item_id("empty"),
+                BatchExportItem::new("test_cam", start, end)
+                    .name("ci batch 2")
+                    .client_item_id("two"),
+            ],
+            &BatchExportOptions::new().new_case("ci batch case", None),
+        )
+        .await
+        .unwrap();
+    let r = &res.results;
+    assert!(
+        res.case_id.is_some()
+            && res.export_ids.len() == 2
+            && r.len() == 3
+            && r[0].success
+            && r[0].client_item_id.as_deref() == Some("one")
+            && !r[1].success
+            && r[1].item_index == 1
+            && r[1].error.as_deref().is_some_and(|e| !e.is_empty())
+            && r[2].success
+            && r[2].client_item_id.as_deref() == Some("two"),
+        "{res:?}"
+    );
+    let batch_case = res.case_id.clone().unwrap();
+    viewer.export_jobs().await.unwrap();
+    for x in &res.export_ids {
+        let e = wait(x.clone()).await;
+        assert_eq!(e.case_id.as_deref(), Some(batch_case.as_str()), "{e:?}");
+    }
+    assert_eq!(ids(ExportsQuery::new().case_id(&batch_case)).await.len(), 2);
+
+    // The case downloads as one zip.
+    let mut zip = viewer.export_case_archive(&batch_case).await.unwrap();
+    let mut head = Vec::new();
+    while head.len() < 4 {
+        match zip.chunk().await.unwrap() {
+            Some(c) => head.extend_from_slice(&c),
+            None => break,
+        }
+    }
+    assert!(head.starts_with(b"PK\x03\x04"), "{head:?}");
+    drop(zip);
+
+    // Moving exports between cases needs an admin.
+    let first = res.export_ids[0].clone();
+    assert_forbidden(
+        "assign",
+        viewer.assign_exports(Some(&kase.id), &[&first]).await,
+    );
+    admin
+        .assign_exports(Some(&kase.id), &[&first])
+        .await
+        .unwrap();
+    let got = ids(ExportsQuery::new().case_id(&kase.id)).await;
+    assert!(got.len() == 2 && got.contains(&first), "{got:?}");
+    admin.assign_exports(None, &[&first]).await.unwrap();
+    assert!(ids(ExportsQuery::new().unassigned()).await.contains(&first));
+    let err = admin
+        .assign_exports(Some("no_such_case"), &[&first])
+        .await
+        .unwrap_err();
+    assert!(err.is_not_found() && !err.is_unsupported(), "{err:?}");
+
+    // Deleting a case keeps its exports unless asked.
+    let second = res.export_ids[1].clone();
+    admin.delete_export_case(&batch_case, false).await.unwrap();
+    assert!(
+        viewer
+            .export_case(&batch_case)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    let kept = viewer.export(&second).await.unwrap();
+    assert_eq!(kept.case_id, None, "{kept:?}");
+    assert!(
+        ids(ExportsQuery::new().unassigned())
+            .await
+            .contains(&second)
+    );
+
+    // Bulk delete is all or nothing.
+    assert_forbidden("delete", viewer.delete_exports(&res.export_ids).await);
+    let err = admin
+        .delete_exports(&[first.as_str(), "no_such_export"])
+        .await
+        .unwrap_err();
+    assert!(err.is_not_found() && !err.is_unsupported(), "{err:?}");
+    viewer.export(&first).await.unwrap();
+    admin.delete_exports(&res.export_ids).await.unwrap();
+    for x in &res.export_ids {
+        assert!(viewer.export(x).await.unwrap_err().is_not_found());
+    }
+
+    admin.delete_export_case(&kase.id, true).await.unwrap();
+    let err = viewer.export(&id).await.unwrap_err();
+    assert!(err.is_not_found(), "case delete kept its export: {err:?}");
+    eprintln!("export cases ok");
 }
 
 #[tokio::test]

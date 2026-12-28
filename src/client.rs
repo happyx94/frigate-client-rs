@@ -858,9 +858,13 @@ impl Client {
     }
 
     /// Like [`get_json`](Self::get_json), skipping Frigate's short API cache.
-    pub(crate) async fn get_json_fresh<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+    pub(crate) async fn get_json_fresh<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T> {
         let resp = self
-            .send_url(Method::GET, &self.url(path, &[]), None, true)
+            .send_url(Method::GET, &self.url(path, query), None, true)
             .await?;
         let bytes = self.read_body(resp, &Method::GET, path).await?;
         serde_json::from_slice(&bytes).map_err(|e| Error::Decode {

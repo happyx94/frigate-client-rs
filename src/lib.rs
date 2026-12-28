@@ -25,7 +25,8 @@
 //! What's covered: version, config, camera names, stats; events (list with filters, get, delete,
 //! sub label, description, retain, manual create/end); review items (list, get, by event, mark
 //! reviewed); recordings (segments, hourly summary, days, gaps, clip URL and download); exports
-//! (start, wait, list, rename, delete, stream the MP4); snapshots,
+//! (start, wait, list, filter, rename, delete, thumbnail, stream the MP4); export cases and
+//! batch exports on Frigate 0.18 (create, rename, assign, delete, zip download); snapshots,
 //! thumbnails, clips and the latest frame. Anything else goes through [`Client::get_json`] or
 //! [`Client::request`].
 //!
@@ -61,6 +62,7 @@
 mod client;
 mod error;
 mod events;
+mod export_cases;
 mod exports;
 mod media;
 pub mod messages;
@@ -75,6 +77,10 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use events::{CreateEvent, Event, EventData, EventsQuery};
+pub use export_cases::{
+    BatchExportItem, BatchExportItemResult, BatchExportOptions, BatchExportResult,
+    EXPORTS_UNASSIGNED, ExportCase, ExportCaseUpdate, ExportsQuery, MAX_BATCH_EXPORTS,
+};
 pub use exports::{Export, ExportJob, ExportOptions};
 pub use media::{SnapshotOptions, ThumbnailFormat};
 pub use recordings::{Recording, RecordingDay, RecordingGap, RecordingHour};

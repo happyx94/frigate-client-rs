@@ -199,6 +199,43 @@ Drop the `wait_for_export` future to cancel it. Renaming and deleting need an
 admin. Frigate 0.18 moved timelapse, delete and the export jobs to new
 endpoints; the client falls back to the older ones by itself.
 
+### Export cases
+
+Frigate 0.18 can group exports into cases, start many exports in one call and
+delete or move them in bulk.
+
+```rust,ignore
+use frigate_client::{BatchExportItem, BatchExportOptions, ExportsQuery};
+
+let res = frigate
+    .start_exports(
+        &[
+            BatchExportItem::new("front_door", t1, t2).name("Arrives"),
+            BatchExportItem::new("driveway", t3, t4).name("Leaves"),
+        ],
+        &BatchExportOptions::new().new_case("Package drop", None),
+    )
+    .await?;
+// wait on each of res.export_ids, then:
+let case_id = res.case_id.unwrap();
+let zip = frigate.export_case_archive(&case_id).await?; // every finished export, streamed
+let mine = frigate.find_exports(&ExportsQuery::new().case_id(&case_id)).await?;
+```
+
+`export_cases`, `export_case`, `create_export_case`, `update_export_case` and
+`delete_export_case` manage cases, `assign_exports` moves exports in or out of
+one, `delete_exports` deletes several at once, `export_jobs` lists queued and
+running exports and `export_thumbnail` fetches an export's preview image.
+Changing cases, filing exports into an existing case and deleting need an
+admin; any user can start a batch into a new case. On older servers the case,
+batch and job calls return `Error::Unsupported`. `delete_exports` deletes one
+export at a time there, `find_exports` filters on the client and the thumbnail
+works as before.
+
+Frigate 0.18.4 answers 500 to `GET /exports/{id}` for an export that is in a
+case, because it can't encode the case's dates. `export` and `wait_for_export`
+then find the export in the list instead.
+
 ## MQTT and websocket
 
 `messages::decode_mqtt` turns a Frigate MQTT message into a typed value. It works
@@ -232,7 +269,8 @@ Handled topics: `events`, `reviews`, `tracked_object_update`, `triggers` and
 | Events | `events` (cameras, labels, sub labels, zones, time range, clip/snapshot/in progress/retained, score, sort, paging), `event`, `delete_event`, `set_sub_label`, `set_description`, `retain_event`, `create_event`, `end_event` |
 | Review | `reviews` (cameras, labels, zones, severity, reviewed, time range), `review`, `review_for_event`, `mark_reviewed`, `mark_unreviewed` |
 | Recordings | `recordings`, `recordings_summary` (by hour), `recording_days`, `recording_gaps` (Frigate 0.17+), `recording_clip`, `recording_clip_url` |
-| Exports | `exports`, `export`, `start_export` (preview, 25x timelapse), `wait_for_export`, `export_job` (Frigate 0.18+), `rename_export`, `delete_export`, `export_video`, `export_video_url` |
+| Exports | `exports`, `find_exports`, `export`, `start_export` (preview, 25x timelapse, case), `wait_for_export`, `export_job` (Frigate 0.18+), `rename_export`, `delete_export`, `delete_exports`, `export_video`, `export_video_url`, `export_thumbnail`, `export_thumbnail_url` |
+| Export cases (Frigate 0.18+) | `export_cases`, `export_case`, `create_export_case`, `update_export_case`, `delete_export_case`, `assign_exports`, `start_exports` (batch), `export_jobs`, `export_case_archive`, `export_case_archive_url` |
 | Media | `event_snapshot`, `snapshot_url`, `event_thumbnail`, `event_clip`, `clip_url`, `review_clip`, `latest_frame` |
 | Anything else | `get_json`, `request` |
 

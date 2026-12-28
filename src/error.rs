@@ -63,10 +63,23 @@ pub enum Error {
     /// Login returned 2xx but no token cookie.
     #[error("frigate: login succeeded but no token cookie came back")]
     NoToken,
+    /// The call needs a newer Frigate, such as export cases on a server before 0.18. `source` is
+    /// what the server answered, when it was asked.
+    #[error("frigate: {feature} need Frigate {version} or newer{}", source.as_ref().map(|e| format!(" ({e})")).unwrap_or_default())]
+    Unsupported {
+        /// What isn't supported, such as `export cases`.
+        feature: &'static str,
+        /// The first Frigate version that has it, such as `0.18`.
+        version: &'static str,
+        /// The server's answer, usually a 404 or 405.
+        #[source]
+        source: Option<Box<Error>>,
+    },
 }
 
 impl Error {
-    /// The HTTP status for [`Error::Api`], or the status reqwest saw.
+    /// The HTTP status for [`Error::Api`], or the status reqwest saw. `None` for
+    /// [`Error::Unsupported`], which keeps the server's answer in `source`.
     pub fn status(&self) -> Option<StatusCode> {
         match self {
             Error::Api { status, .. } => Some(*status),
@@ -78,6 +91,11 @@ impl Error {
     /// True for a 404 from Frigate, such as an unknown event ID or an event without a snapshot.
     pub fn is_not_found(&self) -> bool {
         self.status() == Some(StatusCode::NOT_FOUND)
+    }
+
+    /// True for [`Error::Unsupported`]: the server is too old for the call.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Error::Unsupported { .. })
     }
 
     /// True for a 401 from Frigate.
