@@ -566,6 +566,36 @@ async fn thumbnail_and_archive() {
 }
 
 #[tokio::test]
+async fn only_a_bare_route_404_is_unsupported() {
+    let (server, c) = setup().await;
+    Mock::given(path("/api/cases/empty"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/cases/html"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("<html>404 Not Found</html>"))
+        .mount(&server)
+        .await;
+    Mock::given(path("/api/cases/route"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"detail": "Not Found"})))
+        .mount(&server)
+        .await;
+    for id in ["empty", "html"] {
+        let err = c.export_case(id).await.unwrap_err();
+        assert!(err.is_not_found() && !err.is_unsupported(), "{id}: {err:?}");
+    }
+    let err = c.export_case("route").await.unwrap_err();
+    assert!(err.is_unsupported(), "{err:?}");
+    // The server's answer is the source, not part of the message.
+    assert_eq!(
+        err.to_string(),
+        "frigate: export cases need Frigate 0.18 or newer"
+    );
+    let source = std::error::Error::source(&err).unwrap();
+    assert!(source.to_string().contains("404"), "{source}");
+}
+
+#[tokio::test]
 async fn repeated_ids_are_sent_once() {
     let (server, c) = setup().await;
     Mock::given(method("POST"))

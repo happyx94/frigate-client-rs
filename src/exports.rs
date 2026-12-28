@@ -237,11 +237,11 @@ fn frigate_not_found(e: &Error) -> bool {
     matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message: Some(m), .. } if m != "Not Found")
 }
 
-/// A 404 from the framework for a route the server doesn't have, rather than one Frigate sent
-/// about a missing thing.
+/// FastAPI's bare `{"detail": "Not Found"}` for a route the server doesn't have, rather than a
+/// 404 Frigate sent about a missing thing. Other 404s, such as an empty or HTML body, stay as
+/// they are.
 fn missing_route(e: &Error) -> bool {
-    matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message, .. }
-        if message.as_deref().is_none_or(|m| m == "Not Found"))
+    matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message: Some(m), .. } if m == "Not Found")
 }
 
 fn method_not_allowed(e: &Error) -> bool {

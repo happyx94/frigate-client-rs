@@ -18,7 +18,7 @@ Also in Go, TypeScript and Swift, see [Other languages](#other-languages).
 
 ```toml
 [dependencies]
-frigate-client = "0.5"
+frigate-client = "0.6"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

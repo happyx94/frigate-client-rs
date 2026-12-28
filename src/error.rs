@@ -65,7 +65,7 @@ pub enum Error {
     NoToken,
     /// The call needs a newer Frigate, such as export cases on a server before 0.18. `source` is
     /// what the server answered, when it was asked.
-    #[error("frigate: {feature} need Frigate {version} or newer{}", source.as_ref().map(|e| format!(" ({e})")).unwrap_or_default())]
+    #[error("frigate: {feature} need Frigate {version} or newer")]
     Unsupported {
         /// What isn't supported, such as `export cases`.
         feature: &'static str,
