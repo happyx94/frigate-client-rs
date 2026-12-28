@@ -1,9 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
+### Added
+
+- `Client::recording_gaps` returns the time ranges where nothing was
+  recorded, on some cameras or all of them. Needs Frigate 0.17 or newer.
+  `scale` is rounded down to whole seconds with a minimum of 1.
+- `RecordingGap`.
+
+### Changed
+
+- `recording_clip` fails with `Error::Config` before sending when `end` isn't
+  after `start`.
+- `recordings` drops `motion_heatmap` from `extra` when Frigate sends it as
+  null. A heatmap with data is kept as before.
 - Docs: review marks are per user, and can take a few seconds to show up in
   `reviews` since Frigate queues its database writes.
+
+### CI
+
+- The real-Frigate run now covers gaps, an empty 1970 window, a 400 for a clip
+  of an empty range and the clip's MP4 header.
 
 ## 0.2.1
 

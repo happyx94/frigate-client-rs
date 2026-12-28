@@ -24,7 +24,7 @@
 //!
 //! What's covered: version, config, camera names, stats; events (list with filters, get, delete,
 //! sub label, description, retain, manual create/end); review items (list, get, by event, mark
-//! reviewed); recordings (segments, hourly summary, days, clip URL and download); snapshots,
+//! reviewed); recordings (segments, hourly summary, days, gaps, clip URL and download); snapshots,
 //! thumbnails, clips and the latest frame. Anything else goes through [`Client::get_json`] or
 //! [`Client::request`].
 //!
@@ -67,7 +67,7 @@ pub use client::{
 pub use error::{Error, Result};
 pub use events::{CreateEvent, Event, EventData, EventsQuery};
 pub use media::{SnapshotOptions, ThumbnailFormat};
-pub use recordings::{Recording, RecordingDay, RecordingHour};
+pub use recordings::{Recording, RecordingDay, RecordingGap, RecordingHour};
 pub use reviews::{ReviewData, ReviewSegment, ReviewsQuery};
 pub use system::{CameraStats, DetectorStats, ServiceStats, Stats, StorageStats};
 pub use types::{Attribute, Severity, Timestamp};

@@ -285,15 +285,28 @@ async fn recordings() {
         return;
     };
     let c = client(&url);
-    let recs = until("recordings", Duration::from_secs(120), || async {
+    // The test camera records 10 second segments; wait for a few to land.
+    let recs = until("recordings", Duration::from_secs(180), || async {
         c.recordings("test_cam", None, None)
             .await
             .ok()
-            .filter(|r| !r.is_empty())
+            .filter(|r| r.len() >= 2)
     })
     .await;
-    assert!(recs[0].end_time.0 > recs[0].start_time.0);
-    assert!(recs[0].duration > 0.0);
+    for (i, r) in recs.iter().enumerate() {
+        assert!(r.end_time.0 > r.start_time.0 && r.duration > 0.0, "{r:?}");
+        if i > 0 {
+            assert!(r.start_time.0 >= recs[i - 1].start_time.0, "oldest first");
+        }
+    }
+    let (first, last) = (&recs[0], &recs[recs.len() - 1]);
+
+    // Nothing was recorded in 1970.
+    let none = c
+        .recordings("test_cam", Some(Timestamp(1000.0)), Some(Timestamp(4600.0)))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
 
     let days = c.recordings_summary("test_cam", None).await.unwrap();
     assert!(!days.is_empty());
@@ -301,6 +314,34 @@ async fn recordings() {
     assert_eq!(days[0].day.len(), 10);
     let all = c.recording_days(&["test_cam"], Some("utc")).await.unwrap();
     assert!(all.contains(&days[0].day));
+    assert!(
+        c.recording_days(&["no_such_cam"], None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The 1970 hour is one gap; the span of the segments themselves is mostly covered.
+    let gaps = c
+        .recording_gaps(
+            &["test_cam"],
+            Some(Timestamp(1000.0)),
+            Some(Timestamp(4600.0)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!((gaps[0].start_time.0, gaps[0].end_time.0), (1000.0, 4600.0));
+    let covered = c
+        .recording_gaps(&[], Some(first.start_time), Some(last.end_time), Some(5.0))
+        .await
+        .unwrap();
+    let missing: f64 = covered.iter().map(|g| g.end_time.0 - g.start_time.0).sum();
+    assert!(
+        missing <= (last.end_time.0 - first.start_time.0) / 2.0,
+        "{covered:?}"
+    );
 
     let start = recs[0].start_time;
     let clip = c
@@ -309,10 +350,21 @@ async fn recordings() {
         .unwrap();
     let bytes = clip.bytes().await.unwrap();
     assert!(bytes.len() > 1000, "clip {} bytes", bytes.len());
+    assert_eq!(&bytes[4..8], b"ftyp");
+
+    // Nothing recorded gives a 400.
+    match c
+        .recording_clip("test_cam", Timestamp(1000.0), Timestamp(1010.0))
+        .await
+    {
+        Err(frigate_client::Error::Api { status, .. }) => assert_eq!(status.as_u16(), 400),
+        other => panic!("clip of empty range: {other:?}"),
+    }
     eprintln!(
-        "recordings ok: {} segments, clip {} bytes",
+        "recordings ok: {} segments, clip {} bytes, {} gap(s) in the recorded span",
         recs.len(),
-        bytes.len()
+        bytes.len(),
+        covered.len()
     );
 }
 

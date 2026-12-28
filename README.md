@@ -177,7 +177,7 @@ the base URL points at the wrong server. Change it with
 | System | `version`, `config` (raw JSON), `camera_names`, `stats` |
 | Events | `events` (cameras, labels, sub labels, zones, time range, clip/snapshot/in progress/retained, score, sort, paging), `event`, `delete_event`, `set_sub_label`, `set_description`, `retain_event`, `create_event`, `end_event` |
 | Review | `reviews` (cameras, labels, zones, severity, reviewed, time range), `review`, `review_for_event`, `mark_reviewed`, `mark_unreviewed` |
-| Recordings | `recordings`, `recordings_summary` (by hour), `recording_days`, `recording_clip`, `recording_clip_url` |
+| Recordings | `recordings`, `recordings_summary` (by hour), `recording_days`, `recording_gaps` (Frigate 0.17+), `recording_clip`, `recording_clip_url` |
 | Media | `event_snapshot`, `snapshot_url`, `event_thumbnail`, `event_clip`, `clip_url`, `review_clip`, `latest_frame` |
 | Anything else | `get_json`, `request` |
 

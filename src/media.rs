@@ -143,13 +143,19 @@ impl Client {
             .await
     }
 
-    /// An MP4 of a camera's recordings between two times, as a response to stream.
+    /// An MP4 of a camera's recordings between two times, as a response to
+    /// stream. Not capped by the response size limit. `end` must be after
+    /// `start`, or this fails with [`Error::Config`](crate::Error::Config)
+    /// before sending. Frigate answers 400 when nothing was recorded in the
+    /// range. The stream is copied without re-encoding, so the clip starts at
+    /// the keyframe at or before `start` and can run a little long.
     pub async fn recording_clip(
         &self,
         camera: &str,
         start: Timestamp,
         end: Timestamp,
     ) -> Result<reqwest::Response> {
+        crate::recordings::check_clip_range(start, end)?;
         let path = format!("/{}/start/{start}/end/{end}/clip.mp4", seg(camera)?);
         self.request(Method::GET, &path, &[]).await
     }

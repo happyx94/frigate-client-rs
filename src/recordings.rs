@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Client, seg};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::types::{Timestamp, nullable};
 
 /// One recording segment of a camera.
@@ -75,6 +75,39 @@ pub struct RecordingHour {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A time range with no recordings, from [`Client::recording_gaps`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RecordingGap {
+    /// Start of the gap, whole seconds.
+    #[serde(default)]
+    pub start_time: Timestamp,
+    /// End of the gap, whole seconds.
+    #[serde(default)]
+    pub end_time: Timestamp,
+}
+
+impl RecordingGap {
+    /// A gap from `start_time` to `end_time`, say for tests.
+    pub fn new(start_time: Timestamp, end_time: Timestamp) -> Self {
+        RecordingGap {
+            start_time,
+            end_time,
+        }
+    }
+}
+
+/// Checks a clip range before it goes out.
+pub(crate) fn check_clip_range(start: Timestamp, end: Timestamp) -> Result<()> {
+    if start.0.is_finite() && end.0.is_finite() && end.0 > start.0 {
+        Ok(())
+    } else {
+        Err(Error::Config(format!(
+            "recording clip needs an end after the start, got {start} to {end}"
+        )))
+    }
+}
+
 impl Client {
     /// Recording segments of one camera between two times. `before` defaults to now and `after` to
     /// one hour before `before`.
@@ -91,10 +124,17 @@ impl Client {
         let after = after.unwrap_or(before.offset(-3600.0));
         let (a, b) = (after.to_string(), before.to_string());
         let q = [("after", a.as_str()), ("before", b.as_str())];
-        let list: Option<Vec<Recording>> = self
-            .get_json(&format!("/{}/recordings", seg(camera)?), &q)
-            .await?;
-        Ok(list.unwrap_or_default())
+        let mut list: Vec<Recording> = self
+            .get_json::<Option<Vec<Recording>>>(&format!("/{}/recordings", seg(camera)?), &q)
+            .await?
+            .unwrap_or_default();
+        // Some segments send a null heatmap; drop it.
+        for r in &mut list {
+            if r.extra.get("motion_heatmap").is_some_and(|v| v.is_null()) {
+                r.extra.remove("motion_heatmap");
+            }
+        }
+        Ok(list)
     }
 
     /// Hours with recordings for one camera, grouped by day. `timezone` is an IANA name such as
@@ -136,7 +176,54 @@ impl Client {
             .collect())
     }
 
-    /// URL of an MP4 of a camera's recordings between two times.
+    /// Time ranges between `after` and `before` where none of `cameras` (any
+    /// camera when empty) recorded. Bounds default as in [`Client::recordings`].
+    ///
+    /// Frigate checks the range in steps of `scale` seconds, rounded down to
+    /// whole seconds with a minimum of one; `None`, zero or less uses its
+    /// default of 30. Gap edges fall on those steps and are cut to whole
+    /// seconds, so the first gap can start just before `after` and the last can
+    /// end just before `before`. Frigate treats a bound of 0 as not set. A long
+    /// range at a small scale is slow on the server. Fails with
+    /// [`Error::Config`] for a NaN or infinite bound. Needs Frigate 0.17 or newer.
+    pub async fn recording_gaps(
+        &self,
+        cameras: &[&str],
+        after: Option<Timestamp>,
+        before: Option<Timestamp>,
+        scale: Option<f64>,
+    ) -> Result<Vec<RecordingGap>> {
+        let before = before.unwrap_or_else(Timestamp::now);
+        let after = after.unwrap_or(before.offset(-3600.0));
+        // Frigate walks the range step by step, so an infinite bound would never finish.
+        if !after.0.is_finite() || !before.0.is_finite() {
+            return Err(Error::Config(format!(
+                "recording gaps need finite times, got {after} to {before}"
+            )));
+        }
+        let (a, b) = (after.to_string(), before.to_string());
+        let cams = if cameras.is_empty() {
+            "all".to_owned()
+        } else {
+            cameras.join(",")
+        };
+        let scale = scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| (s.floor() as u64).max(1).to_string());
+        let mut q = vec![
+            ("after", a.as_str()),
+            ("before", b.as_str()),
+            ("cameras", cams.as_str()),
+        ];
+        if let Some(s) = &scale {
+            q.push(("scale", s.as_str()));
+        }
+        let list: Option<Vec<RecordingGap>> = self.get_json("/recordings/unavailable", &q).await?;
+        Ok(list.unwrap_or_default())
+    }
+
+    /// URL of an MP4 of a camera's recordings between two times. `end` should
+    /// be after `start`; [`Client::recording_clip`] checks that, this does not.
     pub fn recording_clip_url(
         &self,
         camera: &str,

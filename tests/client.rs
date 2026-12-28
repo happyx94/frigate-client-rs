@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use frigate_client::{
-    Client, CreateEvent, Error, EventsQuery, ReviewsQuery, Severity, SnapshotOptions,
+    Client, CreateEvent, Error, EventsQuery, RecordingGap, ReviewsQuery, Severity, SnapshotOptions,
     ThumbnailFormat, Timestamp,
 };
 use futures_util::TryStreamExt;
@@ -314,7 +314,8 @@ async fn recordings_send_both_bounds() {
         .unwrap();
     assert_eq!(recs[0].duration, 10.0);
     assert_eq!(recs[0].motion, 3.0);
-    assert!(recs[0].extra.contains_key("motion_heatmap"));
+    // A null heatmap comes through as none.
+    assert!(!recs[0].extra.contains_key("motion_heatmap"));
 
     let now = Timestamp::now().0;
     let reqs = server.received_requests().await.unwrap();
@@ -370,6 +371,126 @@ async fn recording_summaries() {
         c.recording_days(&[], None).await.unwrap(),
         ["2026-12-24", "2026-12-25"]
     );
+}
+
+#[tokio::test]
+async fn recording_heatmap_kept_when_set() {
+    let (server, c) = setup().await;
+    Mock::given(path("/api/cam_a/recordings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": "1-a", "start_time": 1.0, "end_time": 2.0, "motion_heatmap": {"3": 7}}
+        ])))
+        .mount(&server)
+        .await;
+    let recs = c
+        .recordings("cam_a", Some(Timestamp(0.0)), Some(Timestamp(10.0)))
+        .await
+        .unwrap();
+    assert_eq!(recs[0].extra["motion_heatmap"], json!({"3": 7}));
+}
+
+#[tokio::test]
+async fn recording_gaps() {
+    let (server, c) = setup().await;
+    Mock::given(path("/api/recordings/unavailable"))
+        .and(query_param("after", "1000"))
+        .and(query_param("before", "4600"))
+        .and(query_param("cameras", "cam_a,cam b"))
+        .and(query_param("scale", "5"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"start_time": 1000, "end_time": 4600}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let gaps = c
+        .recording_gaps(
+            &["cam_a", "cam b"],
+            Some(Timestamp(1000.0)),
+            Some(Timestamp(4600.0)),
+            Some(5.9),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].start_time, Timestamp(1000.0));
+    assert_eq!(
+        gaps[0],
+        RecordingGap::new(Timestamp(1000.0), Timestamp(4600.0))
+    );
+
+    Mock::given(path("/api/recordings/unavailable"))
+        .and(query_param("cameras", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let scale_of = |q: Option<f64>| {
+        let c = &c;
+        async move {
+            c.recording_gaps(&[], Some(Timestamp(0.0)), Some(Timestamp(10.0)), q)
+                .await
+                .unwrap();
+        }
+    };
+    scale_of(Some(0.2)).await;
+    scale_of(Some(0.0)).await;
+    scale_of(Some(-3.0)).await;
+    scale_of(None).await;
+    c.recording_gaps(&[], None, None, None).await.unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let scale = |i: usize| {
+        reqs[i]
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "scale")
+            .map(|(_, v)| v.into_owned())
+    };
+    assert_eq!(scale(1).as_deref(), Some("1"));
+    assert_eq!(scale(2), None);
+    assert_eq!(scale(3), None);
+    assert_eq!(scale(4), None);
+    let get = |k: &str| -> f64 {
+        reqs[5]
+            .url
+            .query_pairs()
+            .find(|(n, _)| n == k)
+            .unwrap()
+            .1
+            .parse()
+            .unwrap()
+    };
+    assert!((get("before") - Timestamp::now().0).abs() < 60.0);
+    assert!((get("before") - get("after") - 3600.0).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn recording_gaps_need_finite_times() {
+    let (server, c) = setup().await;
+    for (a, b) in [
+        (Some(0.0), Some(f64::INFINITY)),
+        (Some(f64::NAN), Some(10.0)),
+    ] {
+        let err = c
+            .recording_gaps(&[], a.map(Timestamp), b.map(Timestamp), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn recording_clip_checks_range() {
+    let (server, c) = setup().await;
+    for (s, e) in [(200.0, 200.0), (300.0, 200.0), (f64::NAN, 200.0)] {
+        let err = c
+            .recording_clip("cam", Timestamp(s), Timestamp(e))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
