@@ -137,8 +137,12 @@ impl Client {
         Ok(list)
     }
 
-    /// Hours with recordings for one camera, grouped by day. `timezone` is an IANA name such as
-    /// `Europe/Berlin`; `None` means UTC.
+    /// Hours with recordings for one camera, grouped by day, days and hours newest first.
+    /// `timezone` is an IANA name such as `Europe/Berlin`; `None` means UTC.
+    ///
+    /// Frigate builds the list one UTC offset at a time, so across a DST change it sends the older
+    /// days first and splits the day of the change; this sorts them. The hour repeated when clocks
+    /// go back shows up twice, the later one first.
     pub async fn recordings_summary(
         &self,
         camera: &str,
@@ -148,7 +152,14 @@ impl Client {
         let list: Option<Vec<RecordingDay>> = self
             .get_json(&format!("/{}/recordings/summary", seg(camera)?), &q)
             .await?;
-        Ok(list.unwrap_or_default())
+        let mut days = list.unwrap_or_default();
+        days.sort_by(|a, b| b.day.cmp(&a.day));
+        for d in &mut days {
+            // Reversed first so the repeated hour lists the later one first.
+            d.hours.reverse();
+            d.hours.sort_by(|a, b| b.hour.cmp(&a.hour));
+        }
+        Ok(days)
     }
 
     /// Days (`YYYY-MM-DD`, oldest first) that have recordings on any of `cameras`, or on any camera
@@ -209,7 +220,7 @@ impl Client {
         };
         let scale = scale
             .filter(|s| s.is_finite() && *s > 0.0)
-            .map(|s| (s.floor() as u64).max(1).to_string());
+            .map(|s| (s.floor() as u64).clamp(1, i32::MAX as u64).to_string());
         let mut q = vec![
             ("after", a.as_str()),
             ("before", b.as_str()),

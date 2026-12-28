@@ -321,7 +321,7 @@ async fn recordings() {
             .is_empty()
     );
 
-    // The 1970 hour is one gap; the span of the segments themselves is mostly covered.
+    // The 1970 hour is one gap.
     let gaps = c
         .recording_gaps(
             &["test_cam"],
@@ -333,15 +333,34 @@ async fn recordings() {
         .unwrap();
     assert_eq!(gaps.len(), 1, "{gaps:?}");
     assert_eq!((gaps[0].start_time.0, gaps[0].end_time.0), (1000.0, 4600.0));
+    // Frigate counts a step as recorded when any segment overlaps it, so the recorded span in one
+    // step, and the inside of a segment at 1 s steps, have no gaps.
+    let span = last.end_time.0 - first.start_time.0 + 2.0;
     let covered = c
-        .recording_gaps(&[], Some(first.start_time), Some(last.end_time), Some(5.0))
+        .recording_gaps(
+            &["test_cam"],
+            Some(first.start_time),
+            Some(last.end_time),
+            Some(span),
+        )
         .await
         .unwrap();
-    let missing: f64 = covered.iter().map(|g| g.end_time.0 - g.start_time.0).sum();
-    assert!(
-        missing <= (last.end_time.0 - first.start_time.0) / 2.0,
-        "{covered:?}"
-    );
+    assert!(covered.is_empty(), "{covered:?}");
+    for r in [first, last] {
+        if r.end_time.0 - r.start_time.0 <= 2.0 {
+            continue;
+        }
+        let inside = c
+            .recording_gaps(
+                &["test_cam"],
+                Some(r.start_time.offset(0.5)),
+                Some(r.end_time.offset(-0.5)),
+                Some(1.0),
+            )
+            .await
+            .unwrap();
+        assert!(inside.is_empty(), "{r:?}: {inside:?}");
+    }
 
     let start = recs[0].start_time;
     let clip = c

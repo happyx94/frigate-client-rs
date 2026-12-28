@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+
+- `Client::recordings_summary` sorts days and hours newest first. Frigate
+  builds the summary one UTC offset at a time, so across a DST change it sent
+  the older days first and split the day of the change. The hour repeated
+  when clocks go back lists the later one first.
+- `Client::recording_gaps` caps `scale` at 2^31-1 seconds, like the other
+  clients.
+
+### CI
+
+- The real-Frigate test checks gaps exactly instead of allowing up to half the
+  span missing.
+
 ## 0.3.0
 
 ### Added

@@ -374,6 +374,43 @@ async fn recording_summaries() {
 }
 
 #[tokio::test]
+async fn recording_summary_sorted_across_dst() {
+    let (server, c) = setup().await;
+    let h = |hour: &str, d: u32| json!({"hour": hour, "events": 0, "duration": d});
+    Mock::given(path("/api/cam_a/recordings/summary"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"events": 0, "day": "2026-11-01", "hours": [h("01", 10), h("00", 10), h("03", 10), h("02", 10), h("01", 20)]},
+            {"events": 0, "day": "2026-10-31", "hours": [h("23", 10)]},
+            {"events": 0, "day": "2026-11-02", "hours": [h("05", 10)]}
+        ])))
+        .mount(&server)
+        .await;
+    let days = c.recordings_summary("cam_a", None).await.unwrap();
+    let got: Vec<&str> = days
+        .iter()
+        .flat_map(|d| {
+            std::iter::once(d.day.as_str()).chain(d.hours.iter().map(|h| h.hour.as_str()))
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "2026-11-02",
+            "05",
+            "2026-11-01",
+            "03",
+            "02",
+            "01",
+            "01",
+            "00",
+            "2026-10-31",
+            "23"
+        ]
+    );
+    assert_eq!(days[1].hours[2].duration, 20.0);
+}
+
+#[tokio::test]
 async fn recording_heatmap_kept_when_set() {
     let (server, c) = setup().await;
     Mock::given(path("/api/cam_a/recordings"))
@@ -438,6 +475,7 @@ async fn recording_gaps() {
     scale_of(Some(-3.0)).await;
     scale_of(None).await;
     c.recording_gaps(&[], None, None, None).await.unwrap();
+    scale_of(Some(1e21)).await;
     let reqs = server.received_requests().await.unwrap();
     let scale = |i: usize| {
         reqs[i]
@@ -462,6 +500,7 @@ async fn recording_gaps() {
     };
     assert!((get("before") - Timestamp::now().0).abs() < 60.0);
     assert!((get("before") - get("after") - 3600.0).abs() < 1e-6);
+    assert_eq!(scale(6).as_deref(), Some("2147483647"));
 }
 
 #[tokio::test]
