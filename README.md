@@ -12,8 +12,7 @@ Typed, hand-written client for the parts of the API people script against:
 events, review items, recordings, snapshots and stats. Built on reqwest and
 tokio, rustls by default. Tested in CI against a real Frigate 0.18 container.
 
-Same surface as [frigate-client-go](https://github.com/happyx94/frigate-client-go)
-and [frigate-client](https://github.com/happyx94/frigate-client-js) for TypeScript.
+Also in Go, TypeScript and Swift, see [Other languages](#other-languages).
 
 ## Install
 
@@ -220,6 +219,17 @@ are `Timestamp` (Unix seconds as `f64`, like Frigate) and convert to and from
 
 Review marks are per user. Frigate queues its database writes, so a mark can
 take a few seconds to show up in `reviews`.
+
+## Other languages
+
+The same client exists in four languages. All four cover the same REST calls: events, review items, recordings,
+exports, media, system info and login or proxy auth. They differ in what else they ship.
+
+| Language | Repo | Package | MQTT and websocket decoders | Runtime |
+| --- | --- | --- | --- | --- |
+| Go | [frigate-client-go](https://github.com/happyx94/frigate-client-go) | [pkg.go.dev](https://pkg.go.dev/github.com/happyx94/frigate-client-go) | Yes | Standard library only, Go 1.22+ |
+| TypeScript / JavaScript | [frigate-client-js](https://github.com/happyx94/frigate-client-js) | [npm: `frigate-client`](https://www.npmjs.com/package/frigate-client) | Yes | No dependencies, Node 20+, Deno, Bun, browsers |
+| Swift | [frigate-client-swift](https://github.com/happyx94/frigate-client-swift) | [Swift Package Index: `FrigateKit`](https://swiftpackageindex.com/happyx94/frigate-client-swift) | No | No dependencies, Apple platforms, Linux, Android |
 
 ## License
 
