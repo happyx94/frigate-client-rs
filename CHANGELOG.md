@@ -10,7 +10,8 @@
   when the future is dropped. `exports` and `export` read them, `export_video`
   streams the MP4 (not capped) and `export_video_url` links to it.
   `rename_export` and `delete_export` need an admin. `export_job` reads a
-  queued export's progress on Frigate 0.18.
+  queued export's progress on Frigate 0.18. On 0.18 a wait for an ID with
+  neither an export nor a job ends with the not-found error.
 - Works with the 0.18 endpoints and the older ones: timelapse falls back to
   the old playback option, delete to the old per-export DELETE, and rename
   checks the version for 0.15's form.

@@ -148,12 +148,18 @@ pub(crate) fn version_before(v: &str, major: u64, minor: u64) -> bool {
     }
 }
 
+/// A 404 that Frigate sent with its own message, as opposed to the framework's bare "Not Found"
+/// for a route the server doesn't have.
+fn frigate_not_found(e: &Error) -> bool {
+    matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message: Some(m), .. } if m != "Not Found")
+}
+
 fn export_file_path(e: &Export) -> Result<String> {
     let base = e.video_path.rsplit('/').next().unwrap_or_default();
     if base.is_empty() || base == "." || base == ".." {
         return Err(Error::Config(format!("export {} has no video path", e.id)));
     }
-    Ok(format!("/exports/{base}"))
+    Ok(format!("/exports/{}", seg(base)?))
 }
 
 impl Client {
@@ -241,7 +247,9 @@ impl Client {
     /// Polls every `interval` until the export is done and returns it, giving up with
     /// [`Error::Timeout`] after `timeout`. A zero `interval` means one second. Drop the future to
     /// cancel. On Frigate 0.18 a failed or cancelled job comes back as [`Error::ExportFailed`];
-    /// older servers drop a failed export, so the wait runs until the timeout.
+    /// older servers drop a failed export, so the wait runs until the timeout. On 0.18 an ID with
+    /// neither an export nor a job returns the not-found error. Pass [`Duration::MAX`] for no time
+    /// limit. Needs a Tokio runtime with the time driver enabled.
     pub async fn wait_for_export(
         &self,
         id: &str,
@@ -280,6 +288,9 @@ impl Client {
                         // Finished, then deleted.
                         Ok(job) if job.status == "success" => return Err(err),
                         Ok(_) => {}
+                        // 0.18 knows neither the export nor a job: a wrong ID, or a job that
+                        // ended a while ago.
+                        Err(e) if frigate_not_found(&e) => return Err(err),
                         Err(e) if e.is_not_found() => {}
                         Err(e) => return Err(e),
                     }
@@ -299,6 +310,11 @@ impl Client {
         let path = format!("/export/{}", seg(id)?);
         let old = matches!(self.version().await, Ok(v) if version_before(&v, 0, 16));
         if old {
+            if name.contains('/') {
+                return Err(Error::Config(
+                    "this Frigate version can't take a / in an export name".into(),
+                ));
+            }
             self.action(Method::PATCH, &format!("{path}/{}", seg(name)?), None)
                 .await?;
         } else {

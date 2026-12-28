@@ -408,6 +408,20 @@ async fn exports() {
     let (Some(url), Some(auth_url)) = (env_url("FRIGATE_URL"), env_url("FRIGATE_AUTH_URL")) else {
         return;
     };
+    // Run the checks in their own task so a failed assert still leaves time to clean up.
+    let run = tokio::spawn(exports_run(url.clone(), auth_url)).await;
+    let admin = client(&url);
+    for x in admin.exports().await.unwrap_or_default() {
+        if ["ci export", "renamed", "ci timelapse"].contains(&x.name.as_str()) {
+            let _ = admin.delete_export(&x.id).await;
+        }
+    }
+    if let Err(e) = run {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn exports_run(url: String, auth_url: String) {
     // The internal port acts as admin, which renaming and deleting need.
     let admin = client(&url);
     let viewer = Client::builder(&auth_url)

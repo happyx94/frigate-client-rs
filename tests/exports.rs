@@ -333,9 +333,33 @@ async fn rename_by_version() {
         .await;
     c.rename_export("cam_1", "New name").await.unwrap();
     assert!(matches!(
+        c.rename_export("cam_1", "a/b").await.unwrap_err(),
+        Error::Config(_)
+    ));
+    assert!(matches!(
         c.rename_export("cam_1", "").await.unwrap_err(),
         Error::Config(_)
     ));
+}
+
+#[tokio::test]
+async fn wait_ends_when_neither_export_nor_job_exists() {
+    let (server, c) = setup().await;
+    for p in ["/api/exports/cam_gone", "/api/jobs/export/cam_gone"] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"success": false, "message": "Not found"})),
+            )
+            .mount(&server)
+            .await;
+    }
+    let err = c
+        .wait_for_export("cam_gone", Duration::from_millis(10), Duration::MAX)
+        .await
+        .unwrap_err();
+    assert!(err.is_not_found(), "{err:?}");
 }
 
 #[tokio::test]
