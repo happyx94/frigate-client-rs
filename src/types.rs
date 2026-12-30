@@ -294,6 +294,21 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
+/// Decodes a count that Frigate may send as `null` (a SQL sum over no rows), a float or a numeric
+/// string. Anything that isn't a finite, non-negative number reads as 0.
+pub(crate) fn count<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    let n = match v {
+        Some(serde_json::Value::Number(n)) => n.as_f64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    Ok(match n {
+        Some(f) if f.is_finite() && f > 0.0 => f.round() as u64,
+        _ => 0,
+    })
+}
+
 /// A sub label is a string over REST but `["name", score]` in some payloads. Keeps the name.
 pub(crate) fn sub_label<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     #[derive(Deserialize)]

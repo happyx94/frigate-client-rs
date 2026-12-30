@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- `review_summary` returns alert and detection counts, reviewed and total, for
+  the last 24 hours and for each day that has review items, newest day first.
+  Filters by cameras, labels and zones, with a time zone for the day
+  boundaries. Frigate applies zones and audio labels to the 24 hour counts
+  only. Null sums come back as 0. `ReviewCounts::unreviewed_alerts` and
+  `unreviewed_detections` do the subtraction.
+- `timeline` lists what happened to tracked objects and manual events, oldest
+  first, by camera or by object ID. Frigate applies the limit after sorting,
+  so without IDs it returns the oldest entries.
+- `labels`, `sub_labels` and `recognized_license_plates` list the values in
+  use, for filter menus. `split_joined` splits sub labels and plates that
+  Frigate stores joined, like `"Alice, Bob"`.
+- `set_recognized_license_plate` sets or clears an object's plate, like
+  `set_sub_label` does for names.
+- `delete_reviews` deletes review items and the recordings that overlap them.
+  Needs the admin role.
+- The two plate calls return `Error::Unsupported` on servers older than 0.16.
+
 ## 0.6.1
 
 ### Fixed

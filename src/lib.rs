@@ -23,8 +23,9 @@
 //! ```
 //!
 //! What's covered: version, config, camera names, stats; events (list with filters, get, delete,
-//! sub label, description, retain, manual create/end); review items (list, get, by event, mark
-//! reviewed); recordings (segments, hourly summary, days, gaps, clip URL and download); exports
+//! sub label, license plate, description, retain, manual create/end, timeline); labels, sub labels
+//! and plates in use; review items (list, get, by event, mark reviewed, daily counts, delete);
+//! recordings (segments, hourly summary, days, gaps, clip URL and download); exports
 //! (start, wait, list, filter, rename, delete, thumbnail, stream the MP4); export cases and
 //! batch exports on Frigate 0.18 (create, rename, assign, delete, zip download); snapshots,
 //! thumbnails, clips and the latest frame. Anything else goes through [`Client::get_json`] or
@@ -69,6 +70,7 @@ pub mod messages;
 mod recordings;
 mod reviews;
 mod system;
+mod timeline;
 mod types;
 
 pub use client::{
@@ -84,8 +86,12 @@ pub use export_cases::{
 pub use exports::{Export, ExportJob, ExportOptions};
 pub use media::{SnapshotOptions, ThumbnailFormat};
 pub use recordings::{Recording, RecordingDay, RecordingGap, RecordingHour};
-pub use reviews::{ReviewData, ReviewSegment, ReviewsQuery};
+pub use reviews::{
+    ReviewCounts, ReviewData, ReviewSegment, ReviewSummary, ReviewSummaryDay, ReviewSummaryQuery,
+    ReviewsQuery,
+};
 pub use system::{CameraStats, DetectorStats, ServiceStats, Stats, StorageStats};
+pub use timeline::{TimelineData, TimelineEntry, TimelineQuery};
 pub use types::{Attribute, Severity, Timestamp};
 
 /// The reqwest version this crate is built on, for [`ClientBuilder::http_client`] and streamed

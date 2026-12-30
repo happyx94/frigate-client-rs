@@ -257,10 +257,19 @@ fn method_not_allowed(e: &Error) -> bool {
 /// Turns what an older server answers for a missing 0.18 route (a bare 404, or a 405 where the
 /// path collides with an older route) into [`Error::Unsupported`].
 pub(crate) fn or_unsupported(feature: &'static str, e: Error) -> Error {
+    or_unsupported_since(feature, "0.18", e)
+}
+
+/// Like [`or_unsupported`], for a route added in an earlier Frigate version.
+pub(crate) fn or_unsupported_since(
+    feature: &'static str,
+    version: &'static str,
+    e: Error,
+) -> Error {
     if missing_route(&e) || method_not_allowed(&e) {
         Error::Unsupported {
             feature,
-            version: "0.18",
+            version,
             source: Some(Box::new(e)),
         }
     } else {

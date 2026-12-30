@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::client::{Client, Query, pairs, push_bool, push_list, seg};
 use crate::error::{Error, Result};
-use crate::types::{Severity, Timestamp, nullable};
+use crate::types::{Severity, Timestamp, count, nullable};
 
 /// A review item: a stretch of activity on one camera that Frigate grouped into an alert or a
 /// detection.
@@ -195,6 +195,150 @@ impl ReviewsQuery {
     }
 }
 
+/// Alert and detection counts from [`Client::review_summary`]. The reviewed counts are for the
+/// current user.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReviewCounts {
+    /// Alerts the current user marked reviewed.
+    #[serde(default, deserialize_with = "count")]
+    pub reviewed_alert: u64,
+    /// Detections the current user marked reviewed.
+    #[serde(default, deserialize_with = "count")]
+    pub reviewed_detection: u64,
+    /// All alerts.
+    #[serde(default, deserialize_with = "count")]
+    pub total_alert: u64,
+    /// All detections.
+    #[serde(default, deserialize_with = "count")]
+    pub total_detection: u64,
+    /// Fields not listed above.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ReviewCounts {
+    /// Alerts the current user hasn't reviewed yet.
+    pub fn unreviewed_alerts(&self) -> u64 {
+        self.total_alert.saturating_sub(self.reviewed_alert)
+    }
+
+    /// Detections the current user hasn't reviewed yet.
+    pub fn unreviewed_detections(&self) -> u64 {
+        self.total_detection.saturating_sub(self.reviewed_detection)
+    }
+}
+
+/// One day of [`Client::review_summary`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReviewSummaryDay {
+    /// `YYYY-MM-DD` in the requested time zone.
+    #[serde(default, deserialize_with = "nullable")]
+    pub day: String,
+    /// Counts for the day.
+    #[serde(flatten)]
+    pub counts: ReviewCounts,
+}
+
+/// Result of [`Client::review_summary`].
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ReviewSummary {
+    /// The last 24 hours, counting back from now.
+    pub last_24_hours: ReviewCounts,
+    /// Each day that has review items, newest first.
+    pub days: Vec<ReviewSummaryDay>,
+}
+
+/// Filters for [`Client::review_summary`].
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+#[must_use]
+pub struct ReviewSummaryQuery {
+    /// Camera names. Empty means all cameras.
+    pub cameras: Vec<String>,
+    /// Labels. Audio labels only count toward `last_24_hours`.
+    pub labels: Vec<String>,
+    /// Zones. Frigate applies these to `last_24_hours` only, not to the days.
+    pub zones: Vec<String>,
+    /// IANA time zone such as `Europe/Berlin` for where days begin. `None` means UTC.
+    pub timezone: Option<String>,
+}
+
+impl ReviewSummaryQuery {
+    /// An empty query: all cameras, days in UTC.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Camera names.
+    pub fn cameras<I: IntoIterator<Item = S>, S: Into<String>>(mut self, v: I) -> Self {
+        self.cameras = v.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Labels. Audio labels only count toward `last_24_hours`.
+    pub fn labels<I: IntoIterator<Item = S>, S: Into<String>>(mut self, v: I) -> Self {
+        self.labels = v.into_iter().map(Into::into).collect();
+        self
+    }
+    /// Zones. Frigate applies these to `last_24_hours` only.
+    pub fn zones<I: IntoIterator<Item = S>, S: Into<String>>(mut self, v: I) -> Self {
+        self.zones = v.into_iter().map(Into::into).collect();
+        self
+    }
+    /// IANA time zone for the day boundaries.
+    pub fn timezone(mut self, tz: impl Into<String>) -> Self {
+        self.timezone = Some(tz.into());
+        self
+    }
+
+    pub(crate) fn to_query(&self) -> Query {
+        let mut q = Query::new();
+        push_list(&mut q, "cameras", &self.cameras);
+        push_list(&mut q, "labels", &self.labels);
+        push_list(&mut q, "zones", &self.zones);
+        if let Some(tz) = self.timezone.as_ref().filter(|t| !t.is_empty()) {
+            q.push(("timezone", tz.clone()));
+        }
+        q
+    }
+}
+
+fn is_day_key(k: &str) -> bool {
+    let b = k.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+pub(crate) fn decode_summary(
+    m: serde_json::Map<String, serde_json::Value>,
+) -> Result<ReviewSummary> {
+    let decode = |what: &str, v: serde_json::Value| {
+        serde_json::from_value::<ReviewCounts>(if v.is_null() { json!({}) } else { v }).map_err(
+            |e| Error::Decode {
+                context: format!("GET /review/summary {what}"),
+                source: e,
+            },
+        )
+    };
+    let mut out = ReviewSummary::default();
+    for (k, v) in m {
+        if k == "last24Hours" {
+            out.last_24_hours = decode(&k, v)?;
+        } else if is_day_key(&k) {
+            let mut counts = decode(&k, v)?;
+            counts.extra.remove("day");
+            out.days.push(ReviewSummaryDay { day: k, counts });
+        }
+    }
+    out.days.sort_by(|a, b| b.day.cmp(&a.day));
+    Ok(out)
+}
+
 impl Client {
     /// Lists review items, newest first.
     pub async fn reviews(&self, q: &ReviewsQuery) -> Result<Vec<ReviewSegment>> {
@@ -231,20 +375,49 @@ impl Client {
         self.set_reviewed(ids, false).await
     }
 
+    /// Counts of alerts and detections for the last 24 hours and for each day that has review
+    /// items, newest day first. Reviewed counts are for the current user. A camera you can't see,
+    /// or one that doesn't exist, gives all zeros and no days.
+    pub async fn review_summary(&self, q: &ReviewSummaryQuery) -> Result<ReviewSummary> {
+        let m: Option<serde_json::Map<String, serde_json::Value>> = self
+            .get_json("/review/summary", &pairs(&q.to_query()))
+            .await?;
+        decode_summary(m.unwrap_or_default())
+    }
+
+    /// Deletes review items **and the recording segments that overlap them**, for every user.
+    /// The recordings are gone from disk afterwards, not just hidden. The tracked objects in the
+    /// items stay. Needs the admin role. Unknown IDs are ignored.
+    pub async fn delete_reviews<I: IntoIterator<Item = S>, S: AsRef<str>>(
+        &self,
+        ids: I,
+    ) -> Result<()> {
+        let ids = review_ids(ids)?;
+        let body = json!({ "ids": ids });
+        self.action(Method::POST, "/reviews/delete", Some(&body))
+            .await
+            .map(drop)
+    }
+
     async fn set_reviewed<I: IntoIterator<Item = S>, S: AsRef<str>>(
         &self,
         ids: I,
         reviewed: bool,
     ) -> Result<()> {
-        let ids: Vec<String> = ids.into_iter().map(|s| s.as_ref().to_owned()).collect();
-        if ids.is_empty() || ids.iter().any(String::is_empty) {
-            return Err(Error::Config("no review IDs given, or an empty one".into()));
-        }
+        let ids = review_ids(ids)?;
         let body = json!({ "ids": ids, "reviewed": reviewed });
         self.action(Method::POST, "/reviews/viewed", Some(&body))
             .await
             .map(drop)
     }
+}
+
+fn review_ids<I: IntoIterator<Item = S>, S: AsRef<str>>(ids: I) -> Result<Vec<String>> {
+    let ids: Vec<String> = ids.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    if ids.is_empty() || ids.iter().any(String::is_empty) {
+        return Err(Error::Config("no review IDs given, or an empty one".into()));
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -278,5 +451,65 @@ mod tests {
         assert_eq!(q, [("severity", "new_kind".to_owned())]);
         let q = ReviewsQuery::new().severity(Severity::from("")).to_query();
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn summary_query() {
+        assert!(ReviewSummaryQuery::new().to_query().is_empty());
+        let q = ReviewSummaryQuery::new()
+            .cameras(["a", "b"])
+            .labels(["person"])
+            .zones(["porch"])
+            .timezone("Europe/Berlin")
+            .to_query();
+        let s: Vec<String> = q.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(
+            s,
+            [
+                "cameras=a,b",
+                "labels=person",
+                "zones=porch",
+                "timezone=Europe/Berlin"
+            ]
+        );
+    }
+
+    #[test]
+    fn summary_decode() {
+        let m = json!({
+            "last24Hours": {"reviewed_alert": null, "reviewed_detection": 1, "total_alert": 3.0, "total_detection": "4"},
+            "2026-12-01": {"day": "2026-12-01", "reviewed_alert": 0, "reviewed_detection": 0, "total_alert": 1, "total_detection": 2},
+            "2026-12-03": {"day": "2026-12-03", "reviewed_alert": 2, "reviewed_detection": 0, "total_alert": 1, "total_detection": 0, "new": true},
+            "2026-12-02": null,
+            "not-a-day": {"total_alert": 9},
+        });
+        let serde_json::Value::Object(m) = m else {
+            unreachable!()
+        };
+        let s = decode_summary(m).unwrap();
+        assert_eq!(s.last_24_hours.reviewed_alert, 0);
+        assert_eq!(s.last_24_hours.total_alert, 3);
+        assert_eq!(s.last_24_hours.total_detection, 4);
+        assert_eq!(s.last_24_hours.unreviewed_alerts(), 3);
+        assert_eq!(s.last_24_hours.unreviewed_detections(), 3);
+        let days: Vec<&str> = s.days.iter().map(|d| d.day.as_str()).collect();
+        assert_eq!(days, ["2026-12-03", "2026-12-02", "2026-12-01"]);
+        assert_eq!(s.days[0].counts.unreviewed_alerts(), 0);
+        assert!(s.days[0].counts.extra.contains_key("new"));
+        assert!(!s.days[0].counts.extra.contains_key("day"));
+        assert_eq!(s.days[1].counts, ReviewCounts::default());
+        assert_eq!(s.days[2].counts.total_detection, 2);
+
+        let empty = decode_summary(serde_json::Map::new()).unwrap();
+        assert_eq!(empty, ReviewSummary::default());
+        assert!(!is_day_key("2026-1-011"));
+        assert!(!is_day_key("2026x12-01"));
+    }
+
+    #[test]
+    fn review_ids_checked() {
+        assert!(review_ids(Vec::<String>::new()).is_err());
+        assert!(review_ids(["a", ""]).is_err());
+        assert_eq!(review_ids(["a"]).unwrap(), ["a"]);
     }
 }

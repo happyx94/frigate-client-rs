@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use frigate_client::{
     BatchExportItem, BatchExportOptions, Client, CreateEvent, Error, EventsQuery, ExportCaseUpdate,
-    ExportOptions, ExportsQuery, ProxyAuth, ReviewsQuery, SnapshotOptions, ThumbnailFormat,
-    Timestamp, TokenTransport,
+    ExportOptions, ExportsQuery, ProxyAuth, ReviewSummaryQuery, ReviewsQuery, SnapshotOptions,
+    ThumbnailFormat, TimelineQuery, Timestamp, TokenTransport,
 };
 
 /// So a stuck request fails the test instead of hanging the job.
@@ -277,6 +277,137 @@ async fn snapshots_and_review_marks() {
         "snapshots and review marks ok: {id}, snapshot {} bytes, review {}",
         jpg.len(),
         review.id
+    );
+}
+
+#[tokio::test]
+async fn lookups_timeline_and_review_summary() {
+    let (Some(url), Some(auth_url)) = (env_url("FRIGATE_URL"), env_url("FRIGATE_AUTH_URL")) else {
+        return;
+    };
+    let c = client(&url);
+    until("latest frame", Duration::from_secs(60), || async {
+        c.latest_frame("test_cam", &SnapshotOptions::new())
+            .await
+            .ok()
+    })
+    .await;
+    let id = c
+        .create_event(
+            "test_cam",
+            "courier",
+            &CreateEvent::new()
+                .sub_label("Carol, Dave")
+                .duration(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+
+    until("label", Duration::from_secs(60), || async {
+        c.labels(None)
+            .await
+            .ok()
+            .filter(|l| l.iter().any(|x| x == "courier"))
+    })
+    .await;
+    let on_cam = c.labels(Some("test_cam")).await.unwrap();
+    assert!(on_cam.iter().any(|x| x == "courier"), "{on_cam:?}");
+    let err = c.labels(Some("no_such_cam")).await.unwrap_err();
+    assert_eq!(err.status().map(|s| s.as_u16()), Some(403), "{err}");
+
+    until("sub label", Duration::from_secs(60), || async {
+        c.sub_labels(false)
+            .await
+            .ok()
+            .filter(|l| l.iter().any(|x| x == "Carol, Dave"))
+    })
+    .await;
+    let split = c.sub_labels(true).await.unwrap();
+    assert!(
+        split.iter().any(|x| x == "Carol") && split.iter().any(|x| x == "Dave"),
+        "{split:?}"
+    );
+    c.recognized_license_plates(false).await.unwrap();
+    c.recognized_license_plates(true).await.unwrap();
+
+    let tl = until("timeline", Duration::from_secs(60), || async {
+        c.timeline(&TimelineQuery::new().source_ids([id.as_str()]))
+            .await
+            .ok()
+            .filter(|t| !t.is_empty())
+    })
+    .await;
+    assert_eq!(tl[0].source_id, id);
+    assert_eq!(tl[0].camera, "test_cam");
+    assert_eq!(tl[0].source, "api");
+    assert_eq!(tl[0].class_type, "external");
+    assert_eq!(tl[0].data.label, "courier");
+    assert!(tl[0].timestamp.0 > 1.6e9);
+    let few = c
+        .timeline(&TimelineQuery::new().camera("test_cam").limit(5))
+        .await
+        .unwrap();
+    assert!(!few.is_empty() && few.len() <= 5, "{}", few.len());
+    assert!(
+        c.timeline(&TimelineQuery::new().camera("no_such_cam"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    c.set_recognized_license_plate(&id, "ABC123", Some(0.9))
+        .await
+        .unwrap();
+    c.set_recognized_license_plate(&id, "", None).await.unwrap();
+
+    let s = c
+        .review_summary(&ReviewSummaryQuery::new().cameras(["test_cam"]))
+        .await
+        .unwrap();
+    assert!(s.last_24_hours.reviewed_alert <= s.last_24_hours.total_alert);
+    for d in &s.days {
+        assert_eq!(d.day.len(), 10, "{}", d.day);
+    }
+    let s = c
+        .review_summary(
+            &ReviewSummaryQuery::new()
+                .cameras(["test_cam"])
+                .timezone("America/New_York"),
+        )
+        .await
+        .unwrap();
+    assert!(s.days.windows(2).all(|w| w[0].day > w[1].day));
+    let none = c
+        .review_summary(&ReviewSummaryQuery::new().cameras(["no_such_cam"]))
+        .await
+        .unwrap();
+    assert!(none.days.is_empty());
+    assert_eq!(none.last_24_hours.total_alert, 0);
+
+    // An unknown ID deletes nothing, so the recordings other tests use stay.
+    c.delete_reviews(["1.0-nosuchreview"]).await.unwrap();
+    assert!(matches!(
+        c.delete_reviews(Vec::<String>::new()).await,
+        Err(Error::Config(_))
+    ));
+    let viewer = viewer_client(&auth_url);
+    assert_forbidden(
+        "delete reviews",
+        viewer.delete_reviews(["1.0-nosuchreview"]).await,
+    );
+    assert_forbidden(
+        "set plate",
+        viewer
+            .set_recognized_license_plate(&id, "ABC123", None)
+            .await,
+    );
+    assert!(viewer.labels(None).await.is_ok());
+
+    c.delete_event(&id).await.unwrap();
+    eprintln!(
+        "lookups ok: {id}, {} timeline entries, {} summary days",
+        tl.len(),
+        s.days.len()
     );
 }
 

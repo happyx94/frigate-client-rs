@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::client::{Client, Query, pairs, push_bool, push_list, seg};
 use crate::error::{Error, Result};
+use crate::exports::or_unsupported_since;
 use crate::types::{Attribute, Timestamp, nullable, sub_label};
 
 /// A tracked object as stored by Frigate and returned by `/api/events`.
@@ -382,6 +383,35 @@ impl CreateEvent {
     }
 }
 
+const PLATES: &str = "recognized license plates";
+
+fn plate_body(plate: &str, score: Option<f64>) -> serde_json::Value {
+    let mut body = json!({ "recognizedLicensePlate": plate });
+    if let Some(s) = score.filter(|s| !plate.is_empty() && *s > 0.0) {
+        body["recognizedLicensePlateScore"] = json!(s);
+    }
+    body
+}
+
+fn split_query(split_joined: bool) -> Vec<(&'static str, &'static str)> {
+    if split_joined {
+        vec![("split_joined", "1")]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Keeps the strings of a JSON list, dropping nulls and anything else.
+fn strings_only(v: Option<Vec<serde_json::Value>>) -> Vec<String> {
+    v.unwrap_or_default()
+        .into_iter()
+        .filter_map(|x| match x {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
 impl Client {
     /// Lists tracked objects, newest first unless [`EventsQuery::sort`] says otherwise.
     pub async fn events(&self, q: &EventsQuery) -> Result<Vec<Event>> {
@@ -415,6 +445,53 @@ impl Client {
         )
         .await
         .map(drop)
+    }
+
+    /// Sets the recognized license plate of a tracked object, with an optional score above 0 and
+    /// up to 1. An empty `plate` clears the plate and its score. Needs the admin role and Frigate
+    /// 0.16 or newer ([`Error::Unsupported`] before that). Frigate applies it in the background,
+    /// so [`Client::event`] can show the old plate for a moment.
+    pub async fn set_recognized_license_plate(
+        &self,
+        id: &str,
+        plate: &str,
+        score: Option<f64>,
+    ) -> Result<()> {
+        let path = format!("/events/{}/recognized_license_plate", seg(id)?);
+        self.action(Method::POST, &path, Some(&plate_body(plate, score)))
+            .await
+            .map(drop)
+            .map_err(|e| or_unsupported_since(PLATES, "0.16", e))
+    }
+
+    /// Labels that have tracked objects, on one camera or on all of them, sorted. For filter
+    /// menus. A camera that isn't configured, or that you can't see, gives a 403.
+    pub async fn labels(&self, camera: Option<&str>) -> Result<Vec<String>> {
+        let q: Vec<(&str, &str)> = camera
+            .filter(|c| !c.is_empty())
+            .map(|c| ("camera", c))
+            .into_iter()
+            .collect();
+        Ok(strings_only(self.get_json("/labels", &q).await?))
+    }
+
+    /// Sub labels in use, sorted. Frigate stores several names on one object joined, as
+    /// `"Alice, Bob"`; with `split_joined` each name is listed on its own instead.
+    pub async fn sub_labels(&self, split_joined: bool) -> Result<Vec<String>> {
+        let v = self
+            .get_json("/sub_labels", &split_query(split_joined))
+            .await?;
+        Ok(strings_only(v))
+    }
+
+    /// Recognized license plates in use, sorted. `split_joined` works as in
+    /// [`Client::sub_labels`]. Needs Frigate 0.16 or newer ([`Error::Unsupported`] before that).
+    pub async fn recognized_license_plates(&self, split_joined: bool) -> Result<Vec<String>> {
+        let v = self
+            .get_json("/recognized_license_plates", &split_query(split_joined))
+            .await
+            .map_err(|e| or_unsupported_since(PLATES, "0.16", e))?;
+        Ok(strings_only(v))
     }
 
     /// Replaces the description of a tracked object.
@@ -532,5 +609,32 @@ mod tests {
         assert!(e.in_progress());
         e.end_time = Some(Timestamp(12.5));
         assert_eq!(e.duration(), Some(Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn plate_body_score() {
+        assert_eq!(
+            plate_body("ABC123", Some(0.9)),
+            json!({"recognizedLicensePlate": "ABC123", "recognizedLicensePlateScore": 0.9})
+        );
+        assert_eq!(
+            plate_body("ABC123", None),
+            json!({"recognizedLicensePlate": "ABC123"})
+        );
+        assert_eq!(
+            plate_body("ABC123", Some(0.0)),
+            json!({"recognizedLicensePlate": "ABC123"})
+        );
+        assert_eq!(
+            plate_body("", Some(0.9)),
+            json!({"recognizedLicensePlate": ""})
+        );
+    }
+
+    #[test]
+    fn strings_only_drops_others() {
+        let v = vec![json!("a"), json!(null), json!(3), json!("b")];
+        assert_eq!(strings_only(Some(v)), ["a", "b"]);
+        assert!(strings_only(None).is_empty());
     }
 }
