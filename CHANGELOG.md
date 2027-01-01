@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- base64 0.23, without its default `simd-unsafe` feature. It only encodes the
+  basic auth header, so the SIMD engines aren't worth the extra unsafe code.
+
 ## 0.7.1
 
 ### Fixed
