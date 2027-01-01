@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.1
+
+### Fixed
+
+- `recognized_license_plates` returns `Error::Unsupported` on Frigate 0.15.
+  There the request reaches the camera stream route, which answers 404
+  "Camera not found", and that wasn't treated as a missing route.
+- `set_recognized_license_plate` checks its input before sending: a score
+  must be above 0 and at most 1, and a plate at most 100 characters, as
+  Frigate requires. Anything else gives `Error::Config`. A score of 0 used to
+  be dropped without a word.
+- `delete_reviews`, `mark_reviewed` and `mark_unreviewed` send a repeated ID
+  once.
+- `ReviewSummary` derives `Serialize` and `Deserialize`, like the other
+  public types.
+
+### Docs
+
+- `delete_reviews`: the tracked objects in deleted items keep their snapshots,
+  but their clips stop playing, since the recordings are gone. An item still
+  in progress (`ReviewSegment::in_progress()`) is deleted without its
+  recordings.
+- `labels`: the 403 for an unknown camera is Frigate 0.18 behavior.
+
 ## 0.7.0
 
 ### Added

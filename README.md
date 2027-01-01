@@ -268,7 +268,7 @@ Handled topics: `events`, `reviews`, `tracked_object_update`, `triggers` and
 | System | `version`, `config` (raw JSON), `camera_names`, `stats` |
 | Events | `events` (cameras, labels, sub labels, zones, time range, clip/snapshot/in progress/retained, score, sort, paging), `event`, `delete_event`, `set_sub_label`, `set_recognized_license_plate` (Frigate 0.16+), `set_description`, `retain_event`, `create_event`, `end_event`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone) |
 | Filter values | `labels`, `sub_labels`, `recognized_license_plates` (Frigate 0.16+) |
-| Review | `reviews` (cameras, labels, zones, severity, reviewed, time range), `review`, `review_for_event`, `mark_reviewed`, `mark_unreviewed`, `review_summary` (alert and detection counts for the last 24 hours and per day), `delete_reviews` (admin, also deletes the recordings in them) |
+| Review | `reviews` (cameras, labels, zones, severity, reviewed, time range), `review`, `review_for_event`, `mark_reviewed`, `mark_unreviewed`, `review_summary` (alert and detection counts for the last 24 hours and per day), `delete_reviews` (admin, also deletes the recordings in them, so their clips stop playing) |
 | Recordings | `recordings`, `recordings_summary` (by hour), `recording_days`, `recording_gaps` (Frigate 0.17+), `recording_clip`, `recording_clip_url` |
 | Exports | `exports`, `find_exports`, `export`, `start_export` (preview, 25x timelapse, case), `wait_for_export`, `export_job` (Frigate 0.18+), `rename_export`, `delete_export`, `delete_exports`, `export_video`, `export_video_url`, `export_thumbnail`, `export_thumbnail_url` |
 | Export cases (Frigate 0.18+) | `export_cases`, `export_case`, `create_export_case`, `update_export_case`, `delete_export_case`, `assign_exports`, `start_exports` (batch), `export_jobs`, `export_case_archive`, `export_case_archive_url` |
@@ -304,7 +304,10 @@ async fn porch(frigate: &Client, event_id: &str) -> frigate_client::Result<()> {
 ```
 
 `delete_reviews` removes the recording segments that overlap the review items
-too, from disk, for every user. It needs the admin role.
+too, from disk, for every user. It needs the admin role. The tracked objects in
+those items keep their snapshots, but their clips stop playing, since the
+recordings are gone. An item still in progress (`ReviewSegment::in_progress()`,
+no end time yet) is deleted without its recordings.
 
 ## Other languages
 

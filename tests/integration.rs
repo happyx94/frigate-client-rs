@@ -1,6 +1,7 @@
 //! Runs against a real Frigate. CI starts one in Docker with integration/config.yml.
 //! FRIGATE_URL is the unauthenticated port (5000), FRIGATE_AUTH_URL the authenticated one (8971).
 //! Without FRIGATE_URL these tests do nothing, unless FRIGATE_REQUIRED is set.
+//! Tests that delete recordings also need FRIGATE_ALLOW_DESTRUCTIVE=1.
 
 #![cfg(any(feature = "rustls", feature = "native-tls"))]
 
@@ -327,8 +328,6 @@ async fn lookups_timeline_and_review_summary() {
         split.iter().any(|x| x == "Carol") && split.iter().any(|x| x == "Dave"),
         "{split:?}"
     );
-    c.recognized_license_plates(false).await.unwrap();
-    c.recognized_license_plates(true).await.unwrap();
 
     let tl = until("timeline", Duration::from_secs(60), || async {
         c.timeline(&TimelineQuery::new().source_ids([id.as_str()]))
@@ -355,20 +354,54 @@ async fn lookups_timeline_and_review_summary() {
             .is_empty()
     );
 
+    // Once the review item has closed, nothing else writes to the event, so the plate edits
+    // below can't race Frigate's own updates.
+    until("closed review item", Duration::from_secs(90), || async {
+        c.review_for_event(&id)
+            .await
+            .ok()
+            .filter(|r| !r.in_progress())
+    })
+    .await;
+
+    // Frigate applies plate edits in the background, so read them back.
     c.set_recognized_license_plate(&id, "ABC123", Some(0.9))
         .await
         .unwrap();
+    let ev = until("plate set", Duration::from_secs(30), || async {
+        c.event(&id)
+            .await
+            .ok()
+            .filter(|e| e.data.recognized_license_plate.as_deref() == Some("ABC123"))
+    })
+    .await;
+    assert_eq!(ev.data.recognized_license_plate_score, Some(0.9));
+    for split in [false, true] {
+        let plates = c.recognized_license_plates(split).await.unwrap();
+        assert!(plates.iter().any(|p| p == "ABC123"), "{plates:?}");
+    }
     c.set_recognized_license_plate(&id, "", None).await.unwrap();
+    let ev = until("plate cleared", Duration::from_secs(30), || async {
+        c.event(&id)
+            .await
+            .ok()
+            .filter(|e| e.data.recognized_license_plate.is_none())
+    })
+    .await;
+    assert_eq!(ev.data.recognized_license_plate_score, None);
+    let plates = c.recognized_license_plates(false).await.unwrap();
+    assert!(!plates.iter().any(|p| p == "ABC123"), "{plates:?}");
 
+    // The new event's review item is in the last 24 hours, whatever the time zone.
+    let counted = |s: &frigate_client::ReviewSummary| {
+        s.last_24_hours.total_alert + s.last_24_hours.total_detection >= 1
+    };
     let s = c
         .review_summary(&ReviewSummaryQuery::new().cameras(["test_cam"]))
         .await
         .unwrap();
-    assert!(s.last_24_hours.reviewed_alert <= s.last_24_hours.total_alert);
-    for d in &s.days {
-        assert_eq!(d.day.len(), 10, "{}", d.day);
-    }
-    let s = c
+    assert!(counted(&s), "{s:?}");
+    let ny = c
         .review_summary(
             &ReviewSummaryQuery::new()
                 .cameras(["test_cam"])
@@ -376,7 +409,7 @@ async fn lookups_timeline_and_review_summary() {
         )
         .await
         .unwrap();
-    assert!(s.days.windows(2).all(|w| w[0].day > w[1].day));
+    assert!(counted(&ny), "{ny:?}");
     let none = c
         .review_summary(&ReviewSummaryQuery::new().cameras(["no_such_cam"]))
         .await
@@ -1044,4 +1077,51 @@ async fn proxy_secret_and_cookie_refresh() {
     assert_eq!(d.camera_names().await.unwrap(), ["test_cam"]);
     assert!(d.token().is_some(), "logged in on the first 401");
     eprintln!("proxy secret and cookie refresh ok");
+}
+
+/// Deletes a real review item, which also deletes the recordings under it. Only runs with
+/// FRIGATE_ALLOW_DESTRUCTIVE=1. The test harness runs tests in name order, so with
+/// `--test-threads=1` this one runs last and no other test loses recordings it needs.
+#[tokio::test]
+async fn zz_delete_review_destructive() {
+    let Some(url) = env_url("FRIGATE_URL") else {
+        return;
+    };
+    if std::env::var("FRIGATE_ALLOW_DESTRUCTIVE").as_deref() != Ok("1") {
+        eprintln!("skipped: FRIGATE_ALLOW_DESTRUCTIVE is not 1");
+        return;
+    }
+    let c = client(&url);
+    until("latest frame", Duration::from_secs(60), || async {
+        c.latest_frame("test_cam", &SnapshotOptions::new())
+            .await
+            .ok()
+    })
+    .await;
+    let id = c
+        .create_event(
+            "test_cam",
+            "parcel",
+            &CreateEvent::new().duration(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    // Only an ended item has its recordings deleted with it.
+    let review = until("closed review item", Duration::from_secs(90), || async {
+        c.review_for_event(&id)
+            .await
+            .ok()
+            .filter(|r| !r.in_progress())
+    })
+    .await;
+    assert!(review.data.detections.contains(&id));
+
+    c.delete_reviews([review.id.as_str()]).await.unwrap();
+    let err = c.review(&review.id).await.unwrap_err();
+    assert!(err.is_not_found(), "{err}");
+    // The tracked object stays.
+    assert_eq!(c.event(&id).await.unwrap().id, id);
+
+    c.delete_event(&id).await.unwrap();
+    eprintln!("delete review ok: {}", review.id);
 }

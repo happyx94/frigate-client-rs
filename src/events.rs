@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -385,12 +385,45 @@ impl CreateEvent {
 
 const PLATES: &str = "recognized license plates";
 
-fn plate_body(plate: &str, score: Option<f64>) -> serde_json::Value {
+/// Frigate rejects plates over 100 characters.
+const MAX_PLATE_CHARS: usize = 100;
+
+fn plate_body(plate: &str, score: Option<f64>) -> Result<serde_json::Value> {
+    let chars = plate.chars().count();
+    if chars > MAX_PLATE_CHARS {
+        return Err(Error::Config(format!(
+            "a license plate can have at most {MAX_PLATE_CHARS} characters, got {chars}"
+        )));
+    }
+    let in_range = |s: f64| s.is_finite() && s > 0.0 && s <= 1.0;
+    if let Some(s) = score.filter(|s| !in_range(*s)) {
+        return Err(Error::Config(format!(
+            "a license plate score must be above 0 and at most 1, got {s}"
+        )));
+    }
     let mut body = json!({ "recognizedLicensePlate": plate });
-    if let Some(s) = score.filter(|s| !plate.is_empty() && *s > 0.0) {
+    if let Some(s) = score.filter(|_| !plate.is_empty()) {
         body["recognizedLicensePlateScore"] = json!(s);
     }
-    body
+    Ok(body)
+}
+
+/// Before 0.16 there is no `/api/recognized_license_plates`, so the request lands on the camera
+/// stream route `/api/{camera_name}`, which answers 404 `{"message": "Camera not found"}`.
+fn plates_route_missing(e: &Error) -> bool {
+    matches!(e, Error::Api { status: StatusCode::NOT_FOUND, message: Some(m), .. } if m == "Camera not found")
+}
+
+fn plates_unsupported(e: Error) -> Error {
+    if plates_route_missing(&e) {
+        Error::Unsupported {
+            feature: PLATES,
+            version: "0.16",
+            source: Some(Box::new(e)),
+        }
+    } else {
+        or_unsupported_since(PLATES, "0.16", e)
+    }
 }
 
 fn split_query(split_joined: bool) -> Vec<(&'static str, &'static str)> {
@@ -448,9 +481,10 @@ impl Client {
     }
 
     /// Sets the recognized license plate of a tracked object, with an optional score above 0 and
-    /// up to 1. An empty `plate` clears the plate and its score. Needs the admin role and Frigate
-    /// 0.16 or newer ([`Error::Unsupported`] before that). Frigate applies it in the background,
-    /// so [`Client::event`] can show the old plate for a moment.
+    /// up to 1. An empty `plate` clears the plate and its score. A score outside that range, or a
+    /// plate over 100 characters, gives [`Error::Config`] without a request. Needs the admin role
+    /// and Frigate 0.16 or newer ([`Error::Unsupported`] before that). Frigate applies it in the
+    /// background, so [`Client::event`] can show the old plate for a moment.
     pub async fn set_recognized_license_plate(
         &self,
         id: &str,
@@ -458,14 +492,15 @@ impl Client {
         score: Option<f64>,
     ) -> Result<()> {
         let path = format!("/events/{}/recognized_license_plate", seg(id)?);
-        self.action(Method::POST, &path, Some(&plate_body(plate, score)))
+        let body = plate_body(plate, score)?;
+        self.action(Method::POST, &path, Some(&body))
             .await
             .map(drop)
             .map_err(|e| or_unsupported_since(PLATES, "0.16", e))
     }
 
     /// Labels that have tracked objects, on one camera or on all of them, sorted. For filter
-    /// menus. A camera that isn't configured, or that you can't see, gives a 403.
+    /// menus. On Frigate 0.18, a camera that isn't configured, or that you can't see, gives a 403.
     pub async fn labels(&self, camera: Option<&str>) -> Result<Vec<String>> {
         let q: Vec<(&str, &str)> = camera
             .filter(|c| !c.is_empty())
@@ -490,7 +525,7 @@ impl Client {
         let v = self
             .get_json("/recognized_license_plates", &split_query(split_joined))
             .await
-            .map_err(|e| or_unsupported_since(PLATES, "0.16", e))?;
+            .map_err(plates_unsupported)?;
         Ok(strings_only(v))
     }
 
@@ -614,21 +649,47 @@ mod tests {
     #[test]
     fn plate_body_score() {
         assert_eq!(
-            plate_body("ABC123", Some(0.9)),
+            plate_body("ABC123", Some(0.9)).unwrap(),
             json!({"recognizedLicensePlate": "ABC123", "recognizedLicensePlateScore": 0.9})
         );
         assert_eq!(
-            plate_body("ABC123", None),
+            plate_body("ABC123", Some(1.0)).unwrap(),
+            json!({"recognizedLicensePlate": "ABC123", "recognizedLicensePlateScore": 1.0})
+        );
+        assert_eq!(
+            plate_body("ABC123", None).unwrap(),
             json!({"recognizedLicensePlate": "ABC123"})
         );
         assert_eq!(
-            plate_body("ABC123", Some(0.0)),
-            json!({"recognizedLicensePlate": "ABC123"})
-        );
-        assert_eq!(
-            plate_body("", Some(0.9)),
+            plate_body("", Some(0.9)).unwrap(),
             json!({"recognizedLicensePlate": ""})
         );
+        for bad in [0.0, -0.5, 1.01, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(plate_body("ABC123", Some(bad)), Err(Error::Config(_))),
+                "{bad}"
+            );
+        }
+        let long = "Å".repeat(MAX_PLATE_CHARS);
+        assert!(plate_body(&long, None).is_ok());
+        assert!(matches!(
+            plate_body(&format!("{long}1"), None),
+            Err(Error::Config(_))
+        ));
+    }
+
+    #[test]
+    fn plates_on_0_15() {
+        let e = Error::from_body(
+            StatusCode::NOT_FOUND,
+            bytes::Bytes::from_static(br#"{"success":false,"message":"Camera not found"}"#),
+        );
+        assert!(plates_unsupported(e).is_unsupported());
+        let e = Error::from_body(
+            StatusCode::NOT_FOUND,
+            bytes::Bytes::from_static(br#"{"success":false,"message":"Event x not found."}"#),
+        );
+        assert!(!plates_unsupported(e).is_unsupported());
     }
 
     #[test]

@@ -4,6 +4,7 @@ use serde_json::json;
 
 use crate::client::{Client, Query, pairs, push_bool, push_list, seg};
 use crate::error::{Error, Result};
+use crate::exports::check_ids;
 use crate::types::{Severity, Timestamp, count, nullable};
 
 /// A review item: a stretch of activity on one camera that Frigate grouped into an alert or a
@@ -242,12 +243,14 @@ pub struct ReviewSummaryDay {
 }
 
 /// Result of [`Client::review_summary`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ReviewSummary {
     /// The last 24 hours, counting back from now.
+    #[serde(default)]
     pub last_24_hours: ReviewCounts,
     /// Each day that has review items, newest first.
+    #[serde(default)]
     pub days: Vec<ReviewSummaryDay>,
 }
 
@@ -387,13 +390,16 @@ impl Client {
 
     /// Deletes review items **and the recording segments that overlap them**, for every user.
     /// The recordings are gone from disk afterwards, not just hidden. The tracked objects in the
-    /// items stay. Needs the admin role. Unknown IDs are ignored.
+    /// items stay, with their snapshots, but their clips no longer play, since the recordings
+    /// behind them are gone. An item still in progress (no end time yet, see
+    /// [`ReviewSegment::in_progress`]) is deleted without its recordings. Needs the admin role.
+    /// Unknown IDs are ignored, and repeated IDs are sent once.
     pub async fn delete_reviews<I: IntoIterator<Item = S>, S: AsRef<str>>(
         &self,
         ids: I,
     ) -> Result<()> {
-        let ids = review_ids(ids)?;
-        let body = json!({ "ids": ids });
+        let ids: Vec<String> = ids.into_iter().map(|s| s.as_ref().to_owned()).collect();
+        let body = json!({ "ids": check_ids("delete_reviews", ids.as_slice())? });
         self.action(Method::POST, "/reviews/delete", Some(&body))
             .await
             .map(drop)
@@ -404,20 +410,17 @@ impl Client {
         ids: I,
         reviewed: bool,
     ) -> Result<()> {
-        let ids = review_ids(ids)?;
-        let body = json!({ "ids": ids, "reviewed": reviewed });
+        let ids: Vec<String> = ids.into_iter().map(|s| s.as_ref().to_owned()).collect();
+        let call = if reviewed {
+            "mark_reviewed"
+        } else {
+            "mark_unreviewed"
+        };
+        let body = json!({ "ids": check_ids(call, ids.as_slice())?, "reviewed": reviewed });
         self.action(Method::POST, "/reviews/viewed", Some(&body))
             .await
             .map(drop)
     }
-}
-
-fn review_ids<I: IntoIterator<Item = S>, S: AsRef<str>>(ids: I) -> Result<Vec<String>> {
-    let ids: Vec<String> = ids.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    if ids.is_empty() || ids.iter().any(String::is_empty) {
-        return Err(Error::Config("no review IDs given, or an empty one".into()));
-    }
-    Ok(ids)
 }
 
 #[cfg(test)]
@@ -507,9 +510,26 @@ mod tests {
     }
 
     #[test]
-    fn review_ids_checked() {
-        assert!(review_ids(Vec::<String>::new()).is_err());
-        assert!(review_ids(["a", ""]).is_err());
-        assert_eq!(review_ids(["a"]).unwrap(), ["a"]);
+    fn summary_round_trip() {
+        let s = ReviewSummary {
+            last_24_hours: ReviewCounts {
+                reviewed_alert: 1,
+                total_alert: 2,
+                ..Default::default()
+            },
+            days: vec![ReviewSummaryDay {
+                day: "2026-12-03".into(),
+                counts: ReviewCounts {
+                    total_detection: 4,
+                    ..Default::default()
+                },
+            }],
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["last_24_hours"]["total_alert"], 2);
+        assert_eq!(v["days"][0]["day"], "2026-12-03");
+        assert_eq!(v["days"][0]["total_detection"], 4);
+        let back: ReviewSummary = serde_json::from_value(v).unwrap();
+        assert_eq!(back, s);
     }
 }

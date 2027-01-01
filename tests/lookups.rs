@@ -99,8 +99,12 @@ async fn recognized_license_plates() {
 #[tokio::test]
 async fn plates_on_old_server_are_unsupported() {
     let (server, c) = setup().await;
+    // 0.15 has no plates route, so the request reaches the camera stream route /api/{camera_name}.
     Mock::given(path("/api/recognized_license_plates"))
-        .respond_with(missing_route())
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"success": false, "message": "Camera not found"})),
+        )
         .mount(&server)
         .await;
     Mock::given(path("/api/events/1.5-xyz/recognized_license_plate"))
@@ -158,6 +162,19 @@ async fn set_recognized_license_plate() {
         .await
         .unwrap_err();
     assert!(err.is_not_found() && !err.is_unsupported(), "{err}");
+    // Checked before sending. No mock matches these bodies, so a request would get a 404.
+    for score in [0.0, 1.5, f64::NAN] {
+        assert!(matches!(
+            c.set_recognized_license_plate("1.5-xyz", "ABC123", Some(score))
+                .await,
+            Err(Error::Config(_))
+        ));
+    }
+    assert!(matches!(
+        c.set_recognized_license_plate("1.5-xyz", &"X".repeat(101), None)
+            .await,
+        Err(Error::Config(_))
+    ));
     assert!(matches!(
         c.set_recognized_license_plate("", "ABC123", None).await,
         Err(Error::Config(_))
@@ -278,7 +295,8 @@ async fn delete_reviews() {
         )
         .mount(&server)
         .await;
-    c.delete_reviews(["a", "b"]).await.unwrap();
+    // Repeats are sent once.
+    c.delete_reviews(["a", "b", "a"]).await.unwrap();
     assert!(matches!(
         c.delete_reviews(["c"]).await,
         Err(Error::Rejected(m)) if m == "no"

@@ -115,6 +115,8 @@ jobs:
       FRIGATE_AUTH_URL: https://127.0.0.1:8971
       FRIGATE_USER: citest
       FRIGATE_REQUIRED: "1"
+      # Lets the test that deletes a real review item, and its recordings, run. Only set here.
+      FRIGATE_ALLOW_DESTRUCTIVE: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
