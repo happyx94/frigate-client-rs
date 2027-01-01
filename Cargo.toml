@@ -20,7 +20,7 @@ rustls = ["reqwest/rustls"]
 native-tls = ["reqwest/native-tls"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "http2", "charset", "stream"] }
