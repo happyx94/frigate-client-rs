@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use frigate_client::{Client, Error, Export, ExportOptions, Timestamp};
+use frigate_client::{Client, Error, Export, ExportOptions, ExportStream, Timestamp};
 use serde_json::json;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -438,4 +438,48 @@ async fn video_is_streamed_past_the_cap() {
         c.export_video_url(&none).unwrap_err(),
         Error::Config(_)
     ));
+}
+
+#[tokio::test]
+async fn start_sends_stream_only_when_set() {
+    let (server, c) = setup().await;
+    let queued = || {
+        ResponseTemplate::new(202).set_body_json(json!({
+            "success": true, "message": "Export queued.", "export_id": "cam_s", "status": "queued"
+        }))
+    };
+    Mock::given(method("POST"))
+        .and(path("/api/export/cam/start/1700000000/end/1700000030.5"))
+        .and(body_json(json!({"source": "recordings", "stream": "sub"})))
+        .respond_with(queued())
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Left out when not set, so older servers get the same body as before.
+    Mock::given(method("POST"))
+        .and(path("/api/export/cam/start/1700000000/end/1700000030.5"))
+        .and(body_json(json!({"source": "recordings", "name": "x"})))
+        .respond_with(queued())
+        .expect(1)
+        .mount(&server)
+        .await;
+    // The custom endpoint used for timelapses takes no stream.
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/export/custom/cam/start/1700000000/end/1700000030.5",
+        ))
+        .and(body_json(json!({"source": "recordings"})))
+        .respond_with(queued())
+        .expect(1)
+        .mount(&server)
+        .await;
+    for opts in [
+        ExportOptions::new().stream(ExportStream::Sub),
+        ExportOptions::new().name("x"),
+        ExportOptions::new()
+            .timelapse(true)
+            .stream(ExportStream::Main),
+    ] {
+        assert_eq!(c.start_export("cam", S, E, &opts).await.unwrap(), "cam_s");
+    }
 }

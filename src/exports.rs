@@ -160,6 +160,36 @@ pub struct ExportOptions {
     /// Put the export in an existing export case. Frigate allows this for admins only. Needs
     /// Frigate 0.18; older servers would drop it, so [`Client::start_export`] returns [`Error::Unsupported`] there instead.
     pub case_id: Option<String>,
+    /// The recorded stream to export. Left out of the request when `None`. Needs Frigate 0.19;
+    /// older servers ignore it and export the main recordings. Timelapse exports on 0.18 and later
+    /// go to the custom export endpoint, which has no stream choice, so it isn't sent there.
+    pub stream: Option<ExportStream>,
+}
+
+/// The recorded stream an export is cut from, for [`ExportOptions::stream`] and
+/// [`BatchExportOptions::stream`](crate::BatchExportOptions::stream). Frigate 0.19 can record a
+/// camera's sub stream too, usually kept longer, so a clip can still be exported after the main
+/// recordings expired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ExportStream {
+    /// Main where it still exists, sub where it doesn't. Frigate's default.
+    Auto,
+    /// The main stream only.
+    Main,
+    /// The sub stream only.
+    Sub,
+}
+
+impl ExportStream {
+    /// The value Frigate takes: `auto`, `main` or `sub`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExportStream::Auto => "auto",
+            ExportStream::Main => "main",
+            ExportStream::Sub => "sub",
+        }
+    }
 }
 
 impl ExportOptions {
@@ -189,6 +219,12 @@ impl ExportOptions {
     /// Puts the export in an existing export case (Frigate 0.18, admins only).
     pub fn case_id(mut self, id: impl Into<String>) -> Self {
         self.case_id = Some(id.into());
+        self
+    }
+
+    /// Picks the recorded stream to export (Frigate 0.19).
+    pub fn stream(mut self, stream: ExportStream) -> Self {
+        self.stream = Some(stream);
         self
     }
 }
@@ -420,6 +456,9 @@ impl Client {
                 }
                 other => return other,
             }
+        }
+        if let Some(s) = opts.stream {
+            body.insert("stream".into(), s.as_str().into());
         }
         self.start_export_at(&format!("/export{tail}"), &body).await
     }

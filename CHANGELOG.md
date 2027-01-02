@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
+
+### Added
+
+- `ExportOptions::stream` and `BatchExportOptions::stream` pick the recorded
+  stream to export from (`ExportStream::Auto`, `Main` or `Sub`). Frigate 0.19
+  can record sub streams, often kept longer than the main one, so a clip can
+  still be exported after the main recordings expired. Needs Frigate 0.19;
+  older servers ignore it. It is only sent when set, so requests to older
+  servers are unchanged. Timelapse exports don't send it.
+
+### Deprecated
+
+- `retain_event` and the `favorites` events filter. Frigate 0.19 removed the
+  retain endpoints and the filter. They still work on 0.18 and older.
 
 ### Changed
 

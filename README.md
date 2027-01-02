@@ -18,7 +18,7 @@ Also in Go, TypeScript and Swift, see [Other languages](#other-languages).
 
 ```toml
 [dependencies]
-frigate-client = "0.7"
+frigate-client = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -197,7 +197,9 @@ async fn last_minute(frigate: &Client) -> frigate_client::Result<()> {
 
 Drop the `wait_for_export` future to cancel it. Renaming and deleting need an
 admin. Frigate 0.18 moved timelapse, delete and the export jobs to new
-endpoints; the client falls back to the older ones by itself.
+endpoints; the client falls back to the older ones by itself. On Frigate 0.19,
+`.stream(ExportStream::Sub)` (or `Main`, `Auto`) on `ExportOptions` or
+`BatchExportOptions` picks the recorded stream. Older servers ignore it.
 
 ### Export cases
 
@@ -266,7 +268,7 @@ Handled topics: `events`, `reviews`, `tracked_object_update`, `triggers` and
 | Group | Calls |
 |---|---|
 | System | `version`, `config` (raw JSON), `camera_names`, `stats` |
-| Events | `events` (cameras, labels, sub labels, zones, time range, clip/snapshot/in progress/retained, score, sort, paging), `event`, `delete_event`, `set_sub_label`, `set_recognized_license_plate` (Frigate 0.16+), `set_description`, `retain_event`, `create_event`, `end_event`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone) |
+| Events | `events` (cameras, labels, sub labels, zones, time range, clip/snapshot/in progress/retained, score, sort, paging), `event`, `delete_event`, `set_sub_label`, `set_recognized_license_plate` (Frigate 0.16+), `set_description`, `retain_event` (removed in Frigate 0.19), `create_event`, `end_event`, `timeline` (what happened to an object: seen, entered a zone, stopped, gone) |
 | Filter values | `labels`, `sub_labels`, `recognized_license_plates` (Frigate 0.16+) |
 | Review | `reviews` (cameras, labels, zones, severity, reviewed, time range), `review`, `review_for_event`, `mark_reviewed`, `mark_unreviewed`, `review_summary` (alert and detection counts for the last 24 hours and per day), `delete_reviews` (admin, also deletes the recordings in them, so their clips stop playing) |
 | Recordings | `recordings`, `recordings_summary` (by hour), `recording_days`, `recording_gaps` (Frigate 0.17+), `recording_clip`, `recording_clip_url` |

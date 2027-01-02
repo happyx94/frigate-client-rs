@@ -289,6 +289,7 @@ async fn writes() {
     c.end_event(&id, Some(Timestamp(3.25))).await.unwrap();
     c.set_sub_label(&id, "Alice", Some(0.8)).await.unwrap();
     c.set_description(&id, "hi").await.unwrap();
+    #[allow(deprecated)]
     c.retain_event(&id, false).await.unwrap();
     match c.delete_event(&id).await {
         Err(Error::Rejected(m)) => assert_eq!(m, "Event is in progress"),

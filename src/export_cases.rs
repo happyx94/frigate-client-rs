@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::{Client, Query, pairs, push_list, seg};
 use crate::error::{Error, Result};
-use crate::exports::{Export, ExportJob, check_ids, check_range, or_unsupported};
+use crate::exports::{Export, ExportJob, ExportStream, check_ids, check_range, or_unsupported};
 use crate::types::{Timestamp, nullable};
 
 /// A group of exports, for example all the clips about one incident. Frigate 0.18 added cases;
@@ -202,6 +202,9 @@ pub struct BatchExportOptions {
     pub new_case_name: Option<String>,
     /// Description of the new case.
     pub new_case_description: Option<String>,
+    /// The recorded stream for every item in the batch. Left out of the request when `None`.
+    /// Needs Frigate 0.19; 0.18 ignores it and exports the main recordings.
+    pub stream: Option<ExportStream>,
 }
 
 impl BatchExportOptions {
@@ -218,6 +221,11 @@ impl BatchExportOptions {
     pub fn new_case(mut self, name: impl Into<String>, description: Option<&str>) -> Self {
         self.new_case_name = Some(name.into());
         self.new_case_description = description.map(str::to_owned);
+        self
+    }
+    /// Picks the recorded stream for the whole batch (Frigate 0.19).
+    pub fn stream(mut self, stream: ExportStream) -> Self {
+        self.stream = Some(stream);
         self
     }
 }
@@ -445,6 +453,9 @@ impl Client {
             if let Some(d) = nonempty(&opts.new_case_description) {
                 body["new_case_description"] = d.into();
             }
+        }
+        if let Some(s) = opts.stream {
+            body["stream"] = s.as_str().into();
         }
         self.send_json(Method::POST, "/exports/batch", &[], Some(&body))
             .await

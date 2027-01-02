@@ -88,6 +88,8 @@ async fn system_endpoints() {
     eprintln!("system ok: Frigate {v}");
 }
 
+// retain_event and the favorites filter are gone in Frigate 0.19; CI runs 0.18.
+#[allow(deprecated)]
 #[tokio::test]
 async fn manual_event_lifecycle() {
     let Some(url) = env_url("FRIGATE_URL") else {

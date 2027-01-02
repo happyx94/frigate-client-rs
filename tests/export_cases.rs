@@ -1,6 +1,6 @@
 use frigate_client::{
     BatchExportItem, BatchExportOptions, Client, Error, Export, ExportCaseUpdate, ExportOptions,
-    ExportsQuery, MAX_BATCH_EXPORTS, Timestamp,
+    ExportStream, ExportsQuery, MAX_BATCH_EXPORTS, Timestamp,
 };
 use serde_json::json;
 use wiremock::matchers::{header, method, path, path_regex};
@@ -614,4 +614,30 @@ async fn repeated_ids_are_sent_once() {
 async fn body(server: &MockServer, n: usize) -> serde_json::Value {
     let reqs = server.received_requests().await.unwrap();
     serde_json::from_slice(&reqs[n].body).unwrap()
+}
+
+#[tokio::test]
+async fn start_exports_sends_stream_only_when_set() {
+    let (server, c) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/api/exports/batch"))
+        .respond_with(batch_answer())
+        .mount(&server)
+        .await;
+    let items = [BatchExportItem::new(
+        "cam",
+        Timestamp(100.0),
+        Timestamp(200.0),
+    )];
+    c.start_exports(
+        &items,
+        &BatchExportOptions::new().stream(ExportStream::Auto),
+    )
+    .await
+    .unwrap();
+    assert_eq!(body(&server, 0).await["stream"], "auto");
+    c.start_exports(&items, &BatchExportOptions::new())
+        .await
+        .unwrap();
+    assert!(body(&server, 1).await.get("stream").is_none());
 }

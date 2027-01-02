@@ -83,7 +83,7 @@ pub use export_cases::{
     BatchExportItem, BatchExportItemResult, BatchExportOptions, BatchExportResult,
     EXPORTS_UNASSIGNED, ExportCase, ExportCaseUpdate, ExportsQuery, MAX_BATCH_EXPORTS,
 };
-pub use exports::{Export, ExportJob, ExportOptions};
+pub use exports::{Export, ExportJob, ExportOptions, ExportStream};
 pub use media::{SnapshotOptions, ThumbnailFormat};
 pub use recordings::{Recording, RecordingDay, RecordingGap, RecordingHour};
 pub use reviews::{

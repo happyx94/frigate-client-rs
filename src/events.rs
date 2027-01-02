@@ -172,6 +172,7 @@ pub struct EventsQuery {
     /// Only events still in progress, or only finished ones.
     pub in_progress: Option<bool>,
     /// Only retained events.
+    #[deprecated(note = "removed in Frigate 0.19; older servers still take it")]
     pub favorites: Option<bool>,
     /// Minimum top score.
     pub min_score: Option<f64>,
@@ -250,6 +251,8 @@ impl EventsQuery {
         self
     }
     /// Only retained events.
+    #[deprecated(note = "removed in Frigate 0.19; older servers still take it")]
+    #[allow(deprecated)]
     pub fn favorites(mut self, v: bool) -> Self {
         self.favorites = Some(v);
         self
@@ -291,6 +294,7 @@ impl EventsQuery {
         push_bool(&mut q, "has_clip", self.has_clip);
         push_bool(&mut q, "has_snapshot", self.has_snapshot);
         push_bool(&mut q, "in_progress", self.in_progress);
+        #[allow(deprecated)]
         push_bool(&mut q, "favorites", self.favorites);
         if let Some(v) = self.min_score {
             q.push(("min_score", v.to_string()));
@@ -542,6 +546,9 @@ impl Client {
     }
 
     /// Marks a tracked object to be kept forever, or clears the mark.
+    #[deprecated(
+        note = "removed in Frigate 0.19; 0.18 and older still have it. Export a clip to keep it past retention"
+    )]
     pub async fn retain_event(&self, id: &str, retain: bool) -> Result<()> {
         let method = if retain { Method::POST } else { Method::DELETE };
         self.action(method, &format!("/events/{}/retain", seg(id)?), None)
